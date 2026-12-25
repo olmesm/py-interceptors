@@ -727,13 +727,18 @@ class Runtime:
             async with semaphore:
                 return await run_one(item)
 
+        only_failure: Exception | None = None
         try:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(bounded(item)) for item in emitted_items]
         except ExceptionGroup as err:
-            if len(err.exceptions) == 1:
-                raise err.exceptions[0] from None
-            raise
+            if len(err.exceptions) > 1:
+                raise
+            only_failure = err.exceptions[0]
+        if only_failure is not None:
+            # Outside the except block, so that the item's exception keeps its
+            # own __cause__ and __context__.
+            raise only_failure
         return [task.result() for task in tasks]
 
     def _map_parallelism_async(

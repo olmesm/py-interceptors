@@ -360,3 +360,25 @@ def test_thread_pool_stream_map_preserves_input_order_when_items_finish_out_of_o
 
     assert done[0] != 1
     assert result == Numbers(items=[1, 2, 3, 4])
+
+
+@pytest.mark.parametrize("workers", [None, 2], ids=["loop", "pool"])
+def test_a_failed_item_keeps_the_cause_it_was_raised_from(workers: int | None) -> None:
+    class Translate(Interceptor[NumberItem, SquaredItem]):
+        input_type = NumberItem
+        output_type = SquaredItem
+
+        async def enter(self, ctx: NumberItem) -> SquaredItem:
+            try:
+                raise KeyError("root cause")
+            except KeyError as err:
+                raise ValueError("domain error") from err
+
+    per_item: Chain[NumberItem, SquaredItem] = Chain("item").use(Translate)
+    if workers:
+        per_item = per_item.on(ThreadPoolPolicy("pool", workers=workers))
+
+    with Runtime() as runtime, pytest.raises(ValueError, match="domain") as exc_info:
+        asyncio.run(runtime.run_async(split_square(per_item=per_item), Numbers([1])))
+
+    assert isinstance(exc_info.value.__cause__, KeyError)
