@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import ClassVar, Protocol, cast
 from unittest.mock import Mock
 
 import pytest
-from doubles import Fan, Work
+from doubles import Fan, Work, apply_policy
+from doubles import Identity as NoOpWork
 
 from py_interceptors import (
     AmbiguousDependencyError,
@@ -17,7 +19,9 @@ from py_interceptors import (
     DependencyTypeError,
     Interceptor,
     MissingDependencyError,
+    Policy,
     Runtime,
+    ThreadPoolPolicy,
     UnknownDependencyError,
     chain,
     stream_chain,
@@ -470,6 +474,40 @@ def test_a_mock_with_a_spec_stands_in_for_the_real_type() -> None:
     Runtime().run_sync(workflow, Request(user_id=1))
 
     fake.log.assert_called_once_with("enter user=1")
+
+
+# --------------------------------------------------------------------------
+# Dependencies of a StreamInterceptor
+# --------------------------------------------------------------------------
+
+
+class LoggedFan(Fan):
+    logger: Logger
+
+    def collect(self, ctx: Work, items: Iterable[Work]) -> Work:
+        self.logger.log("collect")
+        return super().collect(ctx, items)
+
+
+@pytest.mark.parametrize("policy", [None, ThreadPoolPolicy("pool", workers=2)])
+def test_a_stream_interceptor_gets_its_dependencies(policy: Policy | None) -> None:
+    logger = Logger(name="fan")
+    stage = stream_chain("fan").stream(LoggedFan).map(LoggedWork).build()
+    workflow = apply_policy(
+        chain("root").provide(logger=logger).use(stage).build(), policy
+    )
+
+    with Runtime() as runtime:
+        runtime.run_sync(workflow, Work(1))
+
+    assert logger.events == ["fan:item 0", "fan:collect"]
+
+
+def test_a_stream_interceptor_missing_a_dependency_fails_at_compile() -> None:
+    stage = stream_chain("fan").stream(LoggedFan).map(NoOpWork).build()
+
+    with pytest.raises(MissingDependencyError, match=r"LoggedFan.*logger.*provide"):
+        Runtime().compile(chain("root").use(stage).build(), initial=Work)
 
 
 # --------------------------------------------------------------------------

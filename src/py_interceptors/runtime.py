@@ -24,7 +24,7 @@ from typing import Any, Self, cast
 
 from py_interceptors.chains import BoundInterceptor, Chain, StreamChain
 from py_interceptors.errors import ExecutionError, ValidationError
-from py_interceptors.interceptors import Interceptor
+from py_interceptors.interceptors import Interceptor, StreamInterceptor
 from py_interceptors.plan import CompiledPlan
 from py_interceptors.policies import (
     AsyncPolicy,
@@ -481,7 +481,7 @@ class Runtime:
         if stream_chain.processor is None:
             raise ExecutionError("StreamChain is missing map(...)")
 
-        opener = self._instantiate(stream_chain.opener)
+        opener = self._instantiate_opener(stream_chain.opener)
 
         def stage(name: str, fn: Callable[..., object], *args: object) -> Any:
             return self._run_stage_sync(
@@ -629,7 +629,7 @@ class Runtime:
         if stream_chain.processor is None:
             raise ExecutionError("StreamChain is missing map(...)")
 
-        opener = self._instantiate(stream_chain.opener)
+        opener = self._instantiate_opener(stream_chain.opener)
 
         async def stage(name: str, fn: Callable[..., object], *args: object) -> Any:
             return await self._run_stage_async(
@@ -1024,6 +1024,15 @@ class Runtime:
         resolved = resolve_step_dependencies(
             interceptor_cls, direct, self._provide_var.get()
         )
+        for attr, value in resolved.items():
+            setattr(instance, attr, value)
+        return instance
+
+    def _instantiate_opener(
+        self, opener_cls: type[StreamInterceptor[Any, Any, Any, Any]]
+    ) -> StreamInterceptor[Any, Any, Any, Any]:
+        instance = self._instantiate(opener_cls)
+        resolved = resolve_step_dependencies(opener_cls, {}, self._provide_var.get())
         for attr, value in resolved.items():
             setattr(instance, attr, value)
         return instance

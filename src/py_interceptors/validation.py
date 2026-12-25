@@ -174,6 +174,7 @@ def _validate_stream_chain(
     opener = stream_chain.opener
     processor = stream_chain.processor
     _validate_stream_interceptor_cls(opener)
+    resolve_step_dependencies(opener, {}, provide_stack)
 
     current = initial if initial is not None else opener.input_type
     if not _is_assignable(current, opener.input_type):
