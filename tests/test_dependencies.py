@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import ClassVar, Protocol, cast
+from unittest.mock import Mock
 
 import pytest
 from doubles import Fan, Work
@@ -397,6 +399,77 @@ def test_string_annotation_resolves_by_name_only() -> None:
                 initial=Request,
             )
     assert Step.seen == ["any"]
+
+
+def test_one_unresolvable_annotation_does_not_affect_the_others() -> None:
+    class LocalLogger: ...
+
+    class Step(Interceptor[Request, Request]):
+        input_type = Request
+        output_type = Request
+
+        LIMIT: ClassVar[LocalLogger]
+        local: LocalLogger
+        auth_client: AuthClient
+
+    with pytest.raises(DependencyTypeError, match="expected AuthClient, got str"):
+        chain("x").use(Step, local="any", auth_client="not a client")
+
+    bound = chain("x").use(Step, local="any", auth_client=AuthClient("ok")).build()
+    Runtime().compile(bound, initial=Request)  # LIMIT is not a dependency
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="annotations are eager")
+def test_an_annotation_missing_at_runtime_is_matched_by_name() -> None:
+    namespace: dict[str, object] = {}
+    source = (
+        "from py_interceptors import Interceptor\n"
+        "class Step(Interceptor[int, int]):\n"
+        "    input_type = output_type = int\n"
+        "    dep: OnlyUnderTypeChecking\n"
+    )
+    exec(compile(source, "<step>", "exec", dont_inherit=True), namespace)
+    step = cast(type[Interceptor[int, int]], namespace["Step"])
+
+    Runtime().compile(chain("x").use(step, dep="any").build(), initial=int)
+    with pytest.raises(MissingDependencyError, match="dep"):
+        Runtime().compile(chain("x").use(step).build(), initial=int)
+
+
+class SupportsLog(Protocol):
+    name: str
+
+    def log(self, event: str) -> None: ...
+
+
+class LogsToProtocol(Interceptor[Request, Request]):
+    input_type = Request
+    output_type = Request
+
+    logger: SupportsLog
+
+    def enter(self, ctx: Request) -> Request:
+        self.logger.log("entered")
+        return ctx
+
+
+def test_a_protocol_dependency_accepts_whatever_has_its_members() -> None:
+    logger = Logger(name="duck")
+
+    Runtime().run_sync(chain("x").use(LogsToProtocol, logger=logger), Request(1))
+
+    assert logger.events == ["duck:entered"]
+    with pytest.raises(DependencyTypeError, match="expected SupportsLog, got object"):
+        chain("x").use(LogsToProtocol, logger=object())
+
+
+def test_a_mock_with_a_spec_stands_in_for_the_real_type() -> None:
+    fake = Mock(spec=Logger)
+
+    workflow = chain("x").provide(logger=fake).use(LoggingInterceptor).build()
+    Runtime().run_sync(workflow, Request(user_id=1))
+
+    fake.log.assert_called_once_with("enter user=1")
 
 
 # --------------------------------------------------------------------------

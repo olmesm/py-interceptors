@@ -11,9 +11,8 @@ from py_interceptors.chains import (
     _dependency_hints,
     _has_class_default,
     _interceptor_cls_of,
-    _is_assignable,
     _item_input_spec,
-    _type_name,
+    _StepCls,
 )
 from py_interceptors.errors import (
     AmbiguousDependencyError,
@@ -27,7 +26,7 @@ from py_interceptors.interceptors import (
     StreamInterceptor,
 )
 from py_interceptors.policies import AsyncPolicy, Policy
-from py_interceptors.types import TypeSpec
+from py_interceptors.types import TypeSpec, _is_assignable, _matches, _type_name
 
 
 def _is_async_callable(fn: object) -> bool:
@@ -75,7 +74,7 @@ def _validate_chain(
 
 
 def resolve_step_dependencies(
-    interceptor_cls: type[Interceptor[Any, Any]],
+    interceptor_cls: _StepCls,
     direct: Mapping[str, object],
     provide_stack: tuple[Mapping[str, object], ...],
 ) -> dict[str, object]:
@@ -101,17 +100,21 @@ def resolve_step_dependencies(
         elif not _has_class_default(interceptor_cls, name):
             missing.append(name)
     if missing:
+        name = interceptor_cls.__name__
+        bind = (
+            f"Bind them at .use({name}, ...) or supply"
+            if issubclass(interceptor_cls, Interceptor)
+            else "Supply"
+        )
         raise MissingDependencyError(
-            f"{interceptor_cls.__name__} is missing required "
-            f"dependencies: {', '.join(sorted(missing))}. Bind them at "
-            f".use({interceptor_cls.__name__}, ...) or supply them via "
-            f".provide(...) on this chain or an ancestor."
+            f"{name} is missing required dependencies: {', '.join(sorted(missing))}. "
+            f"{bind} them via .provide(...) on this chain or an ancestor."
         )
     return resolved
 
 
 def _resolve_from_provide_stack(
-    interceptor_cls: type[Interceptor[Any, Any]],
+    interceptor_cls: _StepCls,
     attr_name: str,
     annotation: object,
     provide_stack: tuple[Mapping[str, object], ...],
@@ -127,9 +130,7 @@ def _resolve_from_provide_stack(
     for scope in provide_stack:
         if attr_name in scope:
             value = scope[attr_name]
-            if not isinstance(annotation, str) and not _is_assignable(
-                type(value), annotation
-            ):
+            if not isinstance(annotation, str) and not _matches(value, annotation):
                 raise DependencyTypeError(
                     f"{interceptor_cls.__name__}.{attr_name} expected "
                     f"{_type_name(annotation)}, got "
@@ -140,9 +141,7 @@ def _resolve_from_provide_stack(
             continue
 
         candidates = [
-            name
-            for name, value in scope.items()
-            if _is_assignable(type(value), annotation)
+            name for name, value in scope.items() if _matches(value, annotation)
         ]
         if len(candidates) == 1:
             return scope[candidates[0]], True
@@ -151,8 +150,7 @@ def _resolve_from_provide_stack(
                 f"{interceptor_cls.__name__}.{attr_name} "
                 f"({_type_name(annotation)}) matches multiple values "
                 f"in a single provide(...) scope: {', '.join(sorted(candidates))}. "
-                f"Bind explicitly with .use({interceptor_cls.__name__}, "
-                f"{attr_name}=...) or rename the provide kwarg."
+                f"Provide the one you want as {attr_name}=..."
             )
 
     return None, False

@@ -3,9 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from py_interceptors.chains import Chain, _is_assignable, _type_name
+from py_interceptors.chains import Chain
 from py_interceptors.errors import ExecutionError
-from py_interceptors.types import TypeSpec
+from py_interceptors.types import TypeSpec, _matches, _type_name
 
 if TYPE_CHECKING:
     from py_interceptors.runtime import Runtime
@@ -41,7 +41,7 @@ class CompiledPlan[TIn, TOut]:
         return await self.runtime._run_chain_async(self.root, payload, None)
 
     def _validate_payload(self, payload: object) -> None:
-        if not _is_assignable(type(payload), self.input_spec):
+        if not _matches(payload, self.input_spec):
             raise ExecutionError(
                 f"Plan expects {_type_name(self.input_spec)} but received "
                 f"{_type_name(type(payload))}"

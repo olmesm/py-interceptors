@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import types
+import re
+import sys
 import typing
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, replace
-from typing import Any, Self, get_args, get_origin, get_type_hints, overload
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Self, get_origin, get_type_hints, overload
 
 from py_interceptors.errors import (
     DependencyTypeError,
@@ -17,10 +19,14 @@ from py_interceptors.interceptors import (
     StreamInterceptorCls,
 )
 from py_interceptors.policies import Policy
-from py_interceptors.types import TypeSpec
+from py_interceptors.types import TypeSpec, _matches, _type_name
 
 _RESERVED_INTERCEPTOR_ATTRS: frozenset[str] = frozenset(
-    {"name", "input_type", "output_type"}
+    {"name", "input_type", "output_type", "emit_type", "collect_type"}
+)
+
+type _StepCls = (
+    type[Interceptor[Any, Any]] | type[StreamInterceptor[Any, Any, Any, Any]]
 )
 
 
@@ -30,28 +36,76 @@ def _require_name(name: str, type_name: str) -> str:
     return name
 
 
-def _dependency_hints(
-    interceptor_cls: type[Interceptor[Any, Any]],
-) -> dict[str, object]:
+def _own_annotations(cls: type[object]) -> Mapping[str, object]:
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(
+            cls, format=annotationlib.Format.FORWARDREF
+        )
+    own: Mapping[str, object] = cls.__dict__.get("__annotations__", {})
+    return own
+
+
+@lru_cache(maxsize=1024)
+def _evaluated_annotations(cls: type[Any]) -> Mapping[str, object]:
+    # Raises when any annotation cannot be evaluated; that is not cached, since
+    # the missing name may exist by the next call.
+    return get_type_hints(cls, include_extras=True)
+
+
+def _resolve_annotations(cls: type[Any]) -> Mapping[str, object]:
     """
-    Public, non-``ClassVar`` class annotations other than the reserved
-    metadata names. Annotations stay as strings when forward references
-    cannot be evaluated; those are matched by name only.
+    Every class annotation in the MRO, evaluated where possible.
+
+    One that cannot be evaluated, such as a name imported only under
+    ``TYPE_CHECKING``, stays a string without affecting its neighbours.
     """
 
     try:
-        hints = get_type_hints(interceptor_cls, include_extras=True)
+        # mypy does not see that a class object is hashable.
+        return _evaluated_annotations(cls)  # type: ignore[arg-type]
     except Exception:
-        hints = {}
-        for cls in reversed(interceptor_cls.__mro__):
-            hints.update(getattr(cls, "__annotations__", {}))
+        pass
+
+    hints: dict[str, object] = {}
+    for klass in reversed(cls.__mro__):
+        for attr, annotation in _own_annotations(klass).items():
+            alone = type(
+                klass.__name__,
+                (),
+                {
+                    "__module__": klass.__module__,
+                    "__annotations__": {attr: annotation},
+                },
+            )
+            try:
+                hints[attr] = get_type_hints(alone, include_extras=True)[attr]
+            except Exception:
+                is_text = isinstance(annotation, str)
+                hints[attr] = annotation if is_text else repr(annotation)
+    return hints
+
+
+def _is_class_var(annotation: object) -> bool:
+    if isinstance(annotation, str):
+        return re.match(r"(\w+\.)*ClassVar\b", annotation) is not None
+    return annotation is typing.ClassVar or get_origin(annotation) is typing.ClassVar
+
+
+def _dependency_hints(step_cls: _StepCls) -> dict[str, object]:
+    """
+    Public, non-``ClassVar`` class annotations other than the reserved
+    metadata names. An annotation that is still a string could not be
+    evaluated and is matched by name only.
+    """
 
     return {
         attr: annotation
-        for attr, annotation in hints.items()
+        for attr, annotation in _resolve_annotations(step_cls).items()
         if attr not in _RESERVED_INTERCEPTOR_ATTRS
         and not attr.startswith("_")
-        and get_origin(annotation) is not typing.ClassVar
+        and not _is_class_var(annotation)
     }
 
 
@@ -63,48 +117,6 @@ def _has_class_default(cls: type[object], attr: str) -> bool:
             continue
         if attr in klass.__dict__:
             return True
-    return False
-
-
-def _type_name(spec: object) -> str:
-    name = getattr(spec, "__name__", None)
-    if isinstance(name, str):
-        return name
-    return repr(spec)
-
-
-def _unwrap(spec: object) -> object:
-    while get_origin(spec) in (typing.Annotated, typing.ClassVar):
-        spec = get_args(spec)[0]
-    return spec
-
-
-def _is_assignable(provided: object, required: object) -> bool:
-    """
-    Whether a value of type ``provided`` satisfies the type spec ``required``.
-
-    ``Any``/``object`` match everything, unions match any member, generics
-    compare by origin only (``list[int]`` satisfies ``Sequence``), and plain
-    classes compare with ``issubclass``.
-    """
-
-    provided = _unwrap(provided)
-    required = _unwrap(required)
-    if required in (Any, object) or provided in (Any, object):
-        return True
-    if provided == required:
-        return True
-    if get_origin(required) in (typing.Union, types.UnionType):
-        return any(_is_assignable(provided, arg) for arg in get_args(required))
-    if get_origin(provided) in (typing.Union, types.UnionType):
-        return all(_is_assignable(arg, required) for arg in get_args(provided))
-    provided_cls = get_origin(provided) or provided
-    required_cls = get_origin(required) or required
-    if isinstance(provided_cls, type) and isinstance(required_cls, type):
-        try:
-            return issubclass(provided_cls, required_cls)
-        except TypeError:
-            return False
     return False
 
 
@@ -141,7 +153,7 @@ def _check_direct_bindings(
         annotation = hints[name]
         if isinstance(annotation, str):
             continue
-        if not _is_assignable(type(value), annotation):
+        if not _matches(value, annotation):
             raise DependencyTypeError(
                 f"{interceptor_cls.__name__}.{name} expected "
                 f"{_type_name(annotation)}, got {type(value).__name__}"
@@ -302,6 +314,11 @@ class Chain[TIn, TOut]:
         if not kwargs:
             return self
         return replace(self, provides=tuple({**dict(self.provides), **kwargs}.items()))
+
+    if TYPE_CHECKING:
+        # Nothing else in this class takes a TIn, so without this a type checker
+        # infers it as covariant and accepts run_sync(chain_of_str, 5).
+        def _accepts(self, payload: TIn) -> None: ...
 
     def build(self) -> Self:
         """Return this chain; kept so builder-style call sites read the same."""
