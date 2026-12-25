@@ -35,6 +35,8 @@ everything. To check the values themselves, use
 | Nested policies do not deadlock on each other's workers, in any combination, depth or order | `test_nesting.py` |
 | A sync chain that a stage runs on its own lane or pool uses the worker the stage already has | `test_nesting.py` |
 | A context variable set in `enter` reaches the steps inside it and the step's own later stages | `test_cleanup.py` |
+| The runtime keeps no payload after a run, whether it succeeded, failed or was cancelled | `test_memory.py` |
+| When a step returns something else than it received, what it received is let go before the next step runs, unless it is also the input of a chain or stream stage that is still running | `test_memory.py` |
 | `collect` receives results in the order `stream` emitted the items | `test_stream.py` |
 | Every stage that starts produces one event, `cleanup` only where a class defines it | `test_observers.py`, `test_cleanup.py` |
 

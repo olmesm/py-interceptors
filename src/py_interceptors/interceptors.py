@@ -40,7 +40,10 @@ class Interceptor[TIn, TOut]:
         return ctx
 
     def error(self, ctx: TIn | TOut, err: Exception) -> MaybeAwaitable[TOut]:
-        raise err
+        try:
+            raise err
+        finally:
+            del err  # or the two would keep each other, and ctx, in memory
 
     def cleanup(self) -> MaybeAwaitable[None]:
         """Release what this step holds; runs last, however the step ended."""
@@ -118,7 +121,10 @@ class StreamInterceptor[TIn, TEmit, TCollect, TOut]:
         raise NotImplementedError
 
     def error(self, ctx: TIn, err: Exception) -> MaybeAwaitable[TOut]:
-        raise err
+        try:
+            raise err
+        finally:
+            del err  # or the two would keep each other, and ctx, in memory
 
     def cleanup(self) -> MaybeAwaitable[None]:
         """Release what this step holds; runs last, however the step ended."""

@@ -101,6 +101,13 @@ class _Stage:
     def step_name(self) -> str:
         return self.step.name or type(self.step).__name__
 
+    def call(self) -> object:
+        """Call the method, once, and let go of what it was given."""
+        try:
+            return self.method(*self.args)
+        finally:
+            self.args = ()
+
 
 class _Nested(NamedTuple):
     """A request to run a nested chain or stream chain."""
@@ -121,6 +128,14 @@ class _Outcome(NamedTuple):
 
     value: Any
     error: BaseException | None = None
+
+    def unwrap(self) -> Any:
+        try:
+            if self.error is not None:
+                raise self.error
+            return self.value
+        finally:
+            del self
 
 
 type _Flow = Generator[_Stage | _Nested | _FanOut, _Outcome, _Outcome]
@@ -167,6 +182,11 @@ class _Scope:
 
 # --------------------------------------------------------------------------
 # Work on other threads
+#
+# WHY the ``finally: del`` here and in the drivers: an exception refers to every
+# frame it passed through, and to their callers. If one of those refers back to
+# the exception, all the payloads in them stay in memory until the garbage
+# collector runs.
 # --------------------------------------------------------------------------
 
 
@@ -219,9 +239,14 @@ class _Work:
                 with suppress(Exception):
                     self.future.exception()
             raise
+        finally:
+            del self
 
     async def settle(self) -> Any:
-        return await _settle(asyncio.wrap_future(self.future), self.cancel)
+        try:
+            return await _settle(asyncio.wrap_future(self.future), self.cancel)
+        finally:
+            del self
 
 
 async def _settle(
@@ -236,12 +261,16 @@ async def _settle(
         except asyncio.CancelledError as err:
             if interrupted is None and cancel is not None:
                 cancel()
-            interrupted = err
-    if interrupted is None:
-        return waiter.result()
-    if not waiter.cancelled():
-        waiter.exception()  # mark as retrieved
-    raise interrupted
+            # Without the frames of asyncio.wait: on 3.14 they refer to this task.
+            interrupted = err.with_traceback(None)
+    try:
+        if interrupted is None:
+            return waiter.result()
+        if not waiter.cancelled():
+            waiter.exception()  # mark as retrieved
+        raise interrupted
+    finally:
+        del waiter, cancel, interrupted
 
 
 class _AsyncPortalRunner:
@@ -512,10 +541,9 @@ class Runtime:
             context = contextvars.copy_context()
             return cast(TOut, context.run(self._run_node_sync, chain, payload, scope))
 
-        work = self._portal(_DEFAULT_PORTAL).submit(
-            plan.run_async(payload), contextvars.copy_context()
-        )
-        return cast(TOut, work.join())
+        portal = self._portal(_DEFAULT_PORTAL)
+        context = contextvars.copy_context()
+        return cast(TOut, portal.submit(plan.run_async(payload), context).join())
 
     def get_executor(self, policy: ThreadPolicy | ThreadPoolPolicy) -> Executor:
         """Return the runtime-owned executor for a thread policy."""
@@ -707,7 +735,10 @@ class Runtime:
             task = asyncio.create_task(
                 self._drive_async(node, payload, here), context=scope.fork_context()
             )
-            return await _settle(task, task.cancel)
+            try:
+                return await _settle(task, task.cancel)
+            finally:
+                del task
         if not isinstance(policy, AsyncPolicy) and _stays_on(node, policy):
             return await self._send_node(node, payload, scope, policy).settle()
         return await self._drive_async(
@@ -773,18 +804,26 @@ class Runtime:
         stop = threading.Event()
         running: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = []
 
-        async def hold_and_call() -> Any:
+        # Not the task's own result: the Runner's frames refer to the task, and an
+        # exception to them, which is the cycle described above _Work.
+        ended: list[_Outcome] = []
+
+        async def hold_and_call() -> None:
             task = asyncio.current_task()
             assert task is not None
             running.append((asyncio.get_running_loop(), task))
-            if stop.is_set():
-                raise asyncio.CancelledError
-            with _holding(executor):
-                return await call()
+            try:
+                if stop.is_set():
+                    raise asyncio.CancelledError
+                with _holding(executor):
+                    ended.append(_Outcome(await call()))
+            except BaseException as err:
+                ended.append(_Outcome(None, err))
 
         def run() -> Any:
             with asyncio.Runner() as runner:
-                return runner.run(hold_and_call(), context=context)
+                runner.run(hold_and_call(), context=context)
+            return ended.pop().unwrap()
 
         future = executor.submit(run)
 
@@ -839,9 +878,10 @@ class Runtime:
                 request = flow.send(outcome)
         except StopIteration as done:
             outcome = done.value
-        if outcome.error is not None:
-            raise outcome.error
-        return outcome.value
+        try:
+            return outcome.unwrap()
+        finally:
+            del outcome
 
     async def _drive_async(self, node: _Node, payload: Any, scope: _Scope) -> Any:
         flow = self._flow(node, payload, scope)
@@ -859,9 +899,10 @@ class Runtime:
                 request = flow.send(outcome)
         except StopIteration as done:
             outcome = done.value
-        if outcome.error is not None:
-            raise outcome.error
-        return outcome.value
+        try:
+            return outcome.unwrap()
+        finally:
+            del outcome
 
     def _perform_sync(self, request: _Stage | _Nested | _FanOut, scope: _Scope) -> Any:
         if isinstance(request, _Nested):
@@ -983,9 +1024,12 @@ class Runtime:
         finally:
             if not stays:
                 executor.shutdown()
-        if failures:
-            raise failures[0]
-        return results
+        try:
+            if failures:
+                raise failures[0]
+            return results
+        finally:
+            failures.clear()
 
     async def _map_async(
         self, processor: Chain[Any, Any], items: list[Any], scope: _Scope
@@ -1014,11 +1058,14 @@ class Runtime:
             if len(err.exceptions) > 1:
                 raise
             only_failure = err.exceptions[0]
-        if only_failure is not None:
-            # Outside the except block, so that the item's exception keeps its
-            # own __cause__ and __context__.
-            raise only_failure
-        return [task.result() for task in tasks]
+        try:
+            if only_failure is not None:
+                # Outside the except block, so that the item's exception keeps
+                # its own __cause__ and __context__.
+                raise only_failure
+            return [task.result() for task in tasks]
+        finally:
+            del only_failure, tasks
 
     def _map_parallelism_async(
         self,
@@ -1042,7 +1089,7 @@ class Runtime:
         stage.began = True
         with self._observe(stage, scope):
             self._check_input(stage)
-            result = stage.method(*stage.args)
+            result = stage.call()
             if isawaitable(result) or (
                 stage.name == "stream" and isinstance(result, AsyncIterable)
             ):
@@ -1064,7 +1111,7 @@ class Runtime:
         stage.began = True
         with self._observe(stage, scope):
             self._check_input(stage)
-            result = await _resolve(stage, stage.method(*stage.args))
+            result = await _resolve(stage, stage.call())
             self._check_output(stage, result)
             return result
 
