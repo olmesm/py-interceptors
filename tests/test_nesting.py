@@ -476,7 +476,7 @@ def test_policies_do_not_change_what_a_sync_tree_does(seed: int) -> None:
         lambda: Runtime().run_sync(tree.build(plain, placed=False), Item())
     )
 
-    with Runtime() as runtime:
+    with Runtime(check_types=True) as runtime:
         for run in (
             runtime.run_sync,
             runtime.run_blocking,

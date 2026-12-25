@@ -1,14 +1,22 @@
-"""Which types ``compile`` connects."""
+"""Which types ``compile`` connects, and what ``check_types=True`` verifies."""
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Iterable, Sequence
 from typing import Annotated, Any, Literal, NewType, Protocol, TypedDict
 
 import pytest
+from doubles import Fan, Identity, Work, apply_policy
 
 from py_interceptors import (
+    Chain,
+    ExecutionError,
     Interceptor,
+    Policy,
     Runtime,
+    ThreadPolicy,
+    ThreadPoolPolicy,
     chain,
+    stream_chain,
 )
 from py_interceptors.types import _is_assignable, _matches
 
@@ -154,3 +162,111 @@ def test_a_type_checker_rejects_what_compile_rejects() -> None:
     nested = chain("x").use(MakeAnimal).use(dog_chain)  # type: ignore[arg-type]
     with pytest.raises(Exception, match="expects Dog but received Animal"):
         runtime.compile(nested, initial=int)
+
+
+# --------------------------------------------------------------------------
+# Runtime(check_types=True)
+# --------------------------------------------------------------------------
+
+
+class ReturnsText(Interceptor[Work, Work]):
+    input_type = Work
+    output_type = Work
+
+    def enter(self, ctx: Work) -> Work:
+        return "not work"  # type: ignore[return-value]
+
+
+class LeavesText(Identity):
+    def leave(self, ctx: Work) -> Work:
+        return "not work"  # type: ignore[return-value]
+
+
+class RecoversWithText(Identity):
+    def error(self, ctx: Work, err: Exception) -> Work:
+        return "not work"  # type: ignore[return-value]
+
+
+class Fails(Identity):
+    def enter(self, ctx: Work) -> Work:
+        raise ValueError("boom")
+
+
+class Untyped(Interceptor[Any, Any]):
+    input_type = object
+    output_type = object
+
+    def enter(self, ctx: Any) -> Any:
+        return "not work"
+
+
+class EmitsText(Fan):
+    def stream(self, ctx: Work) -> Iterable[Work]:
+        return ["not work"]  # type: ignore[list-item]
+
+
+class CollectsText(Fan):
+    def collect(self, ctx: Work, items: Iterable[Work]) -> Work:
+        return "not work"  # type: ignore[return-value]
+
+
+def _fan(opener: type[Fan]) -> Chain[Work, Work]:
+    return chain("w").use(stream_chain("fan").stream(opener).map(Identity)).build()
+
+
+BROKEN = [
+    pytest.param(
+        chain("w").use(ReturnsText).build(),
+        r"ReturnsText\.enter returned str but declares output_type = Work",
+        id="enter",
+    ),
+    pytest.param(
+        chain("w").use(LeavesText).build(),
+        r"Chain 'w' must return Work but LeavesText\.leave returned str",
+        id="leave",
+    ),
+    pytest.param(
+        chain("w").use(RecoversWithText).use(Fails).build(),
+        r"Chain 'w' must return Work but RecoversWithText\.error returned str",
+        id="error",
+    ),
+    pytest.param(
+        chain("w").use(Untyped).use(Identity).build(),
+        r"Identity\.enter received str but declares input_type = Work",
+        id="after-an-untyped-step",
+    ),
+    pytest.param(
+        _fan(EmitsText),
+        r"EmitsText\.stream emitted str but declares emit_type = Work",
+        id="stream",
+    ),
+    pytest.param(
+        _fan(CollectsText),
+        r"CollectsText\.collect returned str but declares output_type = Work",
+        id="collect",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [None, ThreadPolicy("lane"), ThreadPoolPolicy("pool", workers=2)],
+    ids=["none", "lane", "pool"],
+)
+@pytest.mark.parametrize(("workflow", "message"), BROKEN)
+def test_check_types_names_the_step_that_broke_its_word(
+    workflow: Chain[Work, Work], message: str, policy: Policy | None
+) -> None:
+    placed = apply_policy(workflow, policy)
+
+    with Runtime(check_types=True) as runtime:
+        with pytest.raises(ExecutionError, match=message):
+            runtime.run_sync(placed, Work(1))
+        with pytest.raises(ExecutionError, match=message):
+            asyncio.run(runtime.run_async(placed, Work(1)))
+
+
+def test_types_are_not_checked_by_default() -> None:
+    result: object = Runtime().run_sync(chain("w").use(ReturnsText).build(), Work())
+
+    assert result == "not work"

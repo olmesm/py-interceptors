@@ -35,7 +35,7 @@ from py_interceptors.policies import (
     ThreadPolicy,
     ThreadPoolPolicy,
 )
-from py_interceptors.types import TypeSpec
+from py_interceptors.types import TypeSpec, _matches, _type_name
 from py_interceptors.validation import (
     _async_reason,
     _is_async_callable,
@@ -336,6 +336,11 @@ class Runtime:
     compiled-plan caches, observer callbacks, thread pools, thread lanes, and
     isolated async portals.
 
+    With ``check_types=True`` every value a step receives and returns is
+    checked against the types the step declares, and a mismatch raises
+    ``ExecutionError`` naming the step. It is off by default because it costs
+    an extra check per stage; turn it on in tests and while exploring.
+
     Example:
         >>> from py_interceptors import Interceptor, Runtime, chain
         >>>
@@ -353,6 +358,7 @@ class Runtime:
         42
     """
 
+    check_types: bool = field(default=False, kw_only=True)
     _executors: dict[PolicyKey, ThreadPoolExecutor] = field(
         default_factory=dict,
         init=False,
@@ -568,11 +574,13 @@ class Runtime:
 
     def _chain_flow(self, chain: Chain[Any, Any], payload: Any, scope: _Scope) -> _Flow:
         current = payload
+        source: _Stage | None = None  # the stage that returned ``current``
         failure: BaseException | None = None
         started: list[tuple[Interceptor[Any, Any], bool]] = []
 
         for item in chain.items:
             if isinstance(item, Chain | StreamChain):
+                stage = None
                 result = yield _Nested(item, current)
             else:
                 try:
@@ -587,7 +595,7 @@ class Runtime:
             if result.error is not None:
                 failure = result.error
                 break
-            current = result.value
+            current, source = result.value, stage
 
         for step, entered in reversed(started):
             # Anything that is not an Exception, such as a cancellation, is not
@@ -600,11 +608,19 @@ class Runtime:
                 result = yield stage
                 failure = result.error
                 if failure is None:
-                    current = result.value
+                    current, source = result.value, stage
             if _overrides(step, "cleanup"):
                 result = yield _Stage("cleanup", step)
                 failure = _first_failure(failure, result.error)
 
+        if self.check_types and failure is None:
+            spec = chain.output_spec
+            if not _matches(current, spec):
+                by = f"{source.step_name}.{source.name}" if source else "its last step"
+                failure = ExecutionError(
+                    f"Chain {chain.name!r} must return {_type_name(spec)} but {by} "
+                    f"returned {_type_name(type(current))}"
+                )
         return _Outcome(current, failure)
 
     def _stream_flow(
@@ -1008,6 +1024,7 @@ class Runtime:
     def _execute_sync(self, stage: _Stage, scope: _Scope) -> Any:
         stage.began = True
         with self._observe(stage, scope):
+            self._check_input(stage)
             result = stage.method(*stage.args)
             if isawaitable(result) or (
                 stage.name == "stream" and isinstance(result, AsyncIterable)
@@ -1023,13 +1040,39 @@ class Runtime:
                 result = asyncio.run(_resolve(stage, result))
             elif stage.name == "stream":
                 result = list(_require_iterable(result))
+            self._check_output(stage, result)
             return result
 
     async def _execute_async(self, stage: _Stage, scope: _Scope) -> Any:
         stage.began = True
         with self._observe(stage, scope):
+            self._check_input(stage)
             result = await _resolve(stage, stage.method(*stage.args))
+            self._check_output(stage, result)
             return result
+
+    def _check_input(self, stage: _Stage) -> None:
+        if not self.check_types:
+            return
+        step = stage.step
+        if stage.name in ("enter", "stream"):
+            _require_type(stage, "received", stage.args[0], "input_type")
+        elif stage.name == "collect" and isinstance(step, StreamInterceptor):
+            for item in stage.args[1]:
+                _require_type(stage, "received an item of type", item, "collect_type")
+
+    def _check_output(self, stage: _Stage, result: Any) -> None:
+        # leave and error of an Interceptor are checked by _chain_flow: they
+        # return the chain's type, not the step's own output_type.
+        if not self.check_types:
+            return
+        if stage.name == "stream":
+            for item in result:
+                _require_type(stage, "emitted", item, "emit_type")
+        elif stage.name in ("enter", "collect") or (
+            stage.name == "error" and isinstance(stage.step, StreamInterceptor)
+        ):
+            _require_type(stage, "returned", result, "output_type")
 
     @contextmanager
     def _observe(self, stage: _Stage, scope: _Scope) -> Iterator[None]:
@@ -1143,3 +1186,12 @@ def _require_iterable(value: object) -> Iterable[Any]:
     if not isinstance(value, Iterable):
         raise ExecutionError("StreamInterceptor.stream must return an iterable")
     return value
+
+
+def _require_type(stage: _Stage, verb: str, value: object, attr: str) -> None:
+    spec = getattr(stage.step, attr)
+    if not _matches(value, spec):
+        raise ExecutionError(
+            f"{stage.step_name}.{stage.name} {verb} {_type_name(type(value))} "
+            f"but declares {attr} = {_type_name(spec)}"
+        )
