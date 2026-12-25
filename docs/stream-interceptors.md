@@ -26,7 +26,8 @@ It has four methods:
 - `stream(ctx)` returns the items, as any iterable or, under `run_async` or
   `run_blocking`, an async iterable (an `async def` generator works). The
   runtime reads all of them into a list before the first item is mapped, so a
-  generator is consumed completely up front.
+  generator is consumed completely up front. For large items, see
+  [Large items](#large-items).
 - `collect(ctx, items)` receives the stage's input `ctx` and the list of
   mapped results, in the order `stream` produced the items, and returns the
   stage's output.
@@ -117,6 +118,38 @@ interceptor. `StreamChain` has no `.provide(...)` and `.stream(...)` takes no
 keyword arguments, so supply them with `.provide(...)` on a chain around the
 stage. Mapped steps resolve theirs from the same chains, or from a mapped chain
 that calls `.provide(...)` itself.
+
+## Large items
+
+All items exist at the same time, because `stream` is read to the end first. When
+an item is large, emit what identifies it and load it in the mapped chain. Then
+only the items being worked on are in memory:
+
+```python
+class RowIds(StreamInterceptor[int, int, int, int]):
+    input_type = int
+    emit_type = int
+    collect_type = int
+    output_type = int
+
+    def stream(self, ctx: int) -> Iterable[int]:
+        return range(ctx)
+
+    def collect(self, ctx: int, items: Iterable[int]) -> int:
+        return sum(items)
+
+
+class LoadAndSum(Interceptor[int, int]):
+    input_type = int
+    output_type = int
+
+    def enter(self, ctx: int) -> int:
+        row = load_row(ctx)
+        return row.total
+```
+
+On a pool with two workers this keeps at most two rows in memory. If one query
+per row is too slow, emit ranges of ids and load a batch at a time.
 
 ## Validation
 
