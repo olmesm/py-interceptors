@@ -9,6 +9,8 @@ The enter/leave/error model follows the interceptors of Clojure's Pedestal
 library. Each interceptor declares `input_type` and `output_type`, and
 `Runtime.compile(...)` checks that every step accepts what the previous step
 returns and that every declared dependency resolves before anything runs.
+[Guarantees](docs/guarantees.md) lists what the library promises and what it
+does not.
 Stream stages split one value into many items, run each item through a child
 chain, and collect the results.
 
@@ -92,6 +94,8 @@ Each interceptor may define:
 - `enter(ctx)`: forward execution, in chain order
 - `leave(ctx)`: unwind in reverse order after success
 - `error(ctx, err)`: unwind in reverse order after a failure
+- `cleanup()`: release what `enter` acquired; runs last however the step ended,
+  including after a cancellation
 
 A stream stage expands one value into many items, runs each item through a
 child chain, then collects the results back into one value:
@@ -115,6 +119,7 @@ pool, or an event loop. A chain without a policy inherits its parent's.
 | Run a workflow from async code | `await Runtime.run_async(...)` |
 | Run an async workflow from sync code with no running event loop, such as a sync FastAPI route | `Runtime.run_blocking(...)` |
 | Validate a workflow before the first request | `Runtime.compile(...)` |
+| Check every value against the declared types, in tests or while exploring | `Runtime(check_types=True)` |
 | Control placement | `ThreadPolicy`, `ThreadPoolPolicy`, `AsyncPolicy` |
 
 ## Public API
@@ -135,16 +140,19 @@ Everything below is importable from `py_interceptors`.
 | `DependencyError` | Subclass of `ValidationError`; base of the four dependency errors |
 | `UnknownDependencyError`, `DependencyTypeError`, `MissingDependencyError`, `AmbiguousDependencyError` | Dependency failures, described in [Dependencies](docs/dependencies.md) |
 | `ExecutionError` | Raised when a valid plan cannot run as asked, for example `run_sync` on a plan with async steps |
+| `PlacementWarning` | Issued by `compile` for a policy that breaks steps which keep loop-bound objects |
 
 ## Deeper docs
 
+- [Guarantees](docs/guarantees.md): what holds whichever policies you choose,
+  what does not, and what to do instead.
 - [Interceptor lifecycle](docs/interceptor-lifecycle.md): `enter`, `leave`,
-  `error`, unwind order, metadata, and chain composition.
+  `error`, `cleanup`, unwind order, metadata, and chain composition.
 - [Stream interceptors](docs/stream-interceptors.md): `stream`, `collect`,
   `error`, and building stream stages with `stream_chain(...)`.
 - [Runtime and policies](docs/runtime-and-policies.md): `run_sync`,
-  `run_async`, `run_blocking`, compilation and caching, policies, placement
-  rules, and stream fan-out concurrency.
+  `run_async`, `run_blocking`, compilation and caching, policies, nesting,
+  cancellation, runtime type checks, and stream fan-out concurrency.
 - [Dependencies](docs/dependencies.md): declaring interceptor dependencies,
   binding them with `.use(Cls, **kwargs)`, and supplying them with
   `.provide(...)`.

@@ -7,7 +7,7 @@ policies need, and sends execution events to observers.
 
 `run_sync(...)` runs a workflow with no async steps and no `AsyncPolicy` on
 the calling thread. On a plan that contains either, it raises
-`ExecutionError` and tells you to use `run_async`.
+`ExecutionError`, which names the async step and the methods to use instead.
 
 ```python
 with Runtime() as runtime:
@@ -45,8 +45,14 @@ Use `with Runtime() as runtime:` in sync code and
 `async with Runtime() as runtime:` in async code. Leaving the block calls
 `shutdown()` or `shutdown_async()`, which stops the runtime's event loop
 threads, shuts down its thread lanes and pools, and clears the plan cache.
-Both take `wait=True` by default; pass `wait=False` to return without joining
-the threads.
+Work already on a lane or pool finishes. A `run_blocking` call still in progress
+is cancelled: its cleanups run and its caller gets a
+`concurrent.futures.CancelledError`.
+
+Both take `wait=True` by default. With `wait=False` they return without joining
+the threads, and cleanups that need a lane or pool may no longer get to run.
+A runtime can be used again after `shutdown()`: it starts new threads, which
+need another `shutdown()`.
 
 There is no startup step. Thread lanes, pools and event loop threads are
 created the first time a stage needs them. In a FastAPI app, open the runtime
@@ -93,11 +99,40 @@ that compare equal but were built separately compile separately, so build a
 workflow once (at module level or at startup) and reuse that object.
 `shutdown()` empties the cache.
 
+mypy cannot always infer the payload type from a bare list or dict display, and
+then reports `Cannot infer value of type parameter "TIn"`. Give the payload a
+name with an annotation, or use `runtime.compile(workflow).run_sync(...)`, which
+already knows the type.
+
+## Checking types at runtime
+
+`compile` compares declarations. It cannot see a step that returns something
+other than what it declares, or what flows out of a step typed `object` or
+`Any`. `Runtime(check_types=True)` checks the values too:
+
+```python
+with Runtime(check_types=True) as runtime:
+    runtime.run_sync(workflow, payload)
+```
+
+```text
+ExecutionError: ParsePrice.enter returned str but declares output_type = int
+```
+
+It checks what `enter`, `stream` and `collect` receive and return, each emitted
+item, what a stream stage's `error` returns, and the value a chain ends with
+after `leave` and `error`. A mismatch fails the stage, so outer `error` handlers
+see it. Generics are checked by their origin only: `list[int]` accepts any
+`list`.
+
+It is off by default because it adds work to every stage, and to every item of a
+fan-out. Turn it on in tests and while trying things out.
+
 ## Policies
 
 | Policy | Where stages run |
 | --- | --- |
-| `ThreadPolicy("main")` | One runtime-owned thread, named `main_0`, shared by every chain in this runtime that uses the name `main`. Stages run one at a time. |
+| `ThreadPolicy("main")` | One runtime-owned thread, named `main_0`, shared by every chain in this runtime that uses the name `main`. It runs one stage at a time. |
 | `ThreadPoolPolicy("api", workers=8)` | A runtime-owned pool of up to 8 threads (`api_0`, `api_1`, ...). One chain's stages run one after another; the pool runs several chains or stream items at once. |
 | `AsyncPolicy()` | The event loop that is already running the workflow: the caller's loop under `run_async`, the runtime's loop under `run_blocking`. |
 | `AsyncPolicy("io", isolated=True)` | A runtime-owned event loop on its own thread named `io`, shared by every chain in this runtime that uses that name. |
@@ -123,6 +158,30 @@ Policy inheritance is lexical. A `Chain` or `StreamChain` without its own
 declares a policy uses it for itself and everything nested in it, and the
 parent continues on its own policy after the child returns.
 
+## Nesting policies
+
+Policies nest in any combination and depth, and a chain may return to a policy
+further out: lane A, then a pool, then lane A again. Chains running at the same
+time may take the same lanes and pools in different orders.
+
+This works because a worker never waits for another worker. A sync chain that
+stays on one thread policy runs there from start to finish. A chain with a child
+on another policy gives its worker back between stages, so stages of other
+chains can run on the lane in between. Do not rely on a lane as a lock around a
+whole chain unless all of the chain stays on that lane.
+
+Three things cannot work, and each says so:
+
+| You write | You get | Do this instead |
+| --- | --- | --- |
+| `run_sync` on a chain with an async step or an `AsyncPolicy` | `ExecutionError` naming the step | `run_blocking(...)` from sync code, `await run_async(...)` from async code |
+| A stage that calls the runtime and blocks on a chain that needs the lane the stage is on | `ExecutionError` at once, not a deadlock | Nest the chain with `.use(...)`, or give it another policy |
+| An async step under a thread policy that opens a client in `enter` and uses it in a later stage | `PlacementWarning` from `compile` | See [Async steps under a thread policy](#async-steps-under-a-thread-policy) |
+
+The second check covers the wait it can prove: one call path that holds every
+worker of the lane or pool. Several stages that each hold one worker of a pool
+while calling the runtime for more of the same pool can still use it up between
+them. Nesting with `.use(...)` avoids the problem altogether.
 ## Placement examples
 
 Thread names in the last column are what `ExecutionEvent.thread` reports for
@@ -136,6 +195,7 @@ these policies.
 | `ThreadPolicy("A")` | none | async steps | thread lane `A`, one `asyncio.run` per stage (see below) |
 | `ThreadPolicy("A")` | `AsyncPolicy()` | async steps | caller's event loop, then the parent resumes on lane `A` |
 | `ThreadPolicy("A")` | `ThreadPoolPolicy("pool", workers=4)` | sync steps | pool `pool`, then the parent resumes on lane `A` |
+| `ThreadPolicy("A")` | `ThreadPolicy("B")` containing a chain on `ThreadPolicy("A")` | sync steps | lane `B`, with the innermost chain back on lane `A` |
 | `ThreadPoolPolicy("pool", workers=4)` | none | sync steps | pool `pool` |
 | `ThreadPoolPolicy("pool", workers=4)` | `AsyncPolicy()` | async steps | caller's event loop |
 | `AsyncPolicy()` | none | sync steps | caller's event loop thread; blocking work here stalls the loop |
@@ -146,15 +206,29 @@ these policies.
 ## Async steps under a thread policy
 
 An async interceptor in a chain under `ThreadPolicy` or `ThreadPoolPolicy`
-runs on that policy's thread, and each of its stages runs inside its own
-`asyncio.run(...)` call. This keeps thread affinity, with two costs:
+runs on that policy's thread, and each of its async stages gets an event loop of
+its own. This keeps thread affinity, with two costs:
 
 - The lane is blocked while the stage's coroutine runs, so a slow `await`
   holds up every other chain on that lane.
-- `enter`, `leave` and `error` of one interceptor run on different event
-  loops. An object bound to a loop, such as an `httpx.AsyncClient`, an
+- `enter`, `leave`, `error` and `cleanup` of one interceptor run on different
+  event loops. An object bound to a loop, such as an `httpx.AsyncClient`, an
   `asyncio.Lock` or a database connection pool, created in `enter` cannot be
-  used in `leave` or `error`.
+  used in the others.
+
+`compile` issues a `PlacementWarning` for an interceptor with two or more async
+stages under a thread policy, since that is where the second cost bites. If the
+stages share nothing bound to a loop, silence it:
+
+```python
+import warnings
+
+from py_interceptors import PlacementWarning
+
+warnings.filterwarnings("ignore", category=PlacementWarning)
+```
+
+Use `"error"` in place of `"ignore"` to make `compile` reject such chains.
 
 For async IO inside a thread-affined workflow, put the async steps in a child
 chain with `.on(AsyncPolicy())`. The child then runs on the caller's event
@@ -221,6 +295,29 @@ on the thread that called `asyncio.run`.
 uses the same `ThreadPolicy("main") -> AsyncPolicy() -> ThreadPolicy("main")`
 shape around a stream stage.
 
+## Cancellation
+
+Cancelling a `run_async` call, directly or through `asyncio.timeout`, stops the
+workflow and runs `cleanup` for every step that had started, innermost first.
+`leave` and `error` do not run, and the caller gets the `CancelledError`. The
+items of a fan-out are cancelled the same way when one of them fails.
+
+- An async stage is interrupted at its current `await`, on whichever loop it
+  runs.
+- A sync stage on a lane or pool cannot be interrupted. The run waits for that
+  stage to return, starts no further stage except cleanups, and then raises. A
+  timeout around slow blocking work therefore fires late.
+- Interrupting `run_sync` or `run_blocking` with Ctrl-C does the same. A second
+  Ctrl-C stops waiting.
+
+## Context variables
+
+A context variable set in `enter` is visible to every step after it in the same
+chain, to everything nested in those steps, and to the interceptor's own `leave`,
+`error` and `cleanup`, whichever policies they run under. `ContextVar.reset` works
+there too, so a tracing span opened in `enter` can be closed in `cleanup`.
+Whether a change is visible outside the chain that made it is not specified.
+
 ## Stream fan-out concurrency
 
 A stream stage runs its mapped chain once per emitted item. How many items run
@@ -240,15 +337,16 @@ order they finished in.
 
 Under a pool, when the stream stage itself already runs on a worker of that
 pool (for example because a parent chain is on the same pool), that worker
-processes items too and the runtime submits at most `n - 1` helpers. Nested
-stream stages on one pool therefore cannot deadlock waiting for a free worker.
+processes items too, so nested stream stages on one pool do not wait for a free
+worker.
 
 When an item fails:
 
-- Sync fan-out on a pool: workers stop taking new items, items already running
-  finish, and the first exception is raised.
-- Async fan-out: the remaining items are cancelled. A single failure is
-  raised as it is; if several items fail before the cancellation reaches
+- On a pool, under `run_sync` or when the whole stage is sync and runs on that
+  pool: workers stop taking new items, items already running finish, and the
+  first exception is raised.
+- Otherwise the remaining items are [cancelled](#cancellation). A single failure
+  is raised as it is; if several items fail before the cancellation reaches
   them, they are raised together as an `ExceptionGroup`.
 
 In both cases the exception goes to the stream interceptor's `error` method;

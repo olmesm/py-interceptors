@@ -3,6 +3,7 @@
 `Runtime.add_observer(callback)` registers a function that receives an
 `ExecutionEvent` after every stage: `enter`, `leave` and `error` for
 interceptors, and `stream`, `collect` and `error` for stream interceptors.
+`cleanup` is reported for the classes that define it.
 It returns the runtime, so calls can be chained. The library does no logging
 of its own.
 
@@ -42,22 +43,22 @@ workflow.
 
 | Field | Value |
 | --- | --- |
-| `execution_id` | `int`, numbered from 1 per `Runtime`; every stage of one `run_*` call shares it, including stages on other threads |
+| `execution_id` | `int`, numbered from 1 per `Runtime`; every stage of one `run_*` call shares it, including stages on other threads. A `run_*` call made inside a stage is a run of its own, with its own id and path |
 | `chain` | name of the chain or stream chain that owns the stage |
 | `path` | tuple of chain names from the root to `chain`, e.g. `('orders', 'enrich')`. A stream stage mapped over a bare interceptor class adds a `'stream-map'` entry |
-| `stage` | `'enter'`, `'leave'`, `'error'`, `'stream'` or `'collect'` |
+| `stage` | `'enter'`, `'leave'`, `'error'`, `'stream'`, `'collect'` or `'cleanup'` |
 | `step` | the interceptor's `name`, or its class name when `name` is unset |
 | `policy` | the effective policy as a string, e.g. `"ThreadPolicy('main')"`, `"ThreadPoolPolicy('api', workers=8)"`, `"AsyncPolicy()"`, or `None` |
 | `thread` | `threading.current_thread().name` where the stage ran |
 | `elapsed_ms` | wall time of the stage in milliseconds |
-| `error` | the exception the stage raised, or `None` |
+| `error` | the exception the stage raised, or `None`. A cancelled stage reports an `asyncio.CancelledError`, which is a `BaseException` and not an `Exception` |
 
 Events carry no payload: the context values passing through the chain are
 not included.
 
 ## Exception notes
 
-When a stage raises an `Exception`, the runtime adds a note to it with
+When a stage raises, the runtime adds a note to the exception with
 `add_note` and re-raises the same object. The note names the stage:
 
 ```text
@@ -83,6 +84,8 @@ what the workflow does:
   `enter` stage this means the interceptor is not added to the unwind stack,
   so its own `leave` and `error` do not run, and outer `error` handlers
   receive the observer's exception.
+- After a cancelled stage, the cancellation still propagates and the observer's
+  exception is added to it as a note.
 - Observers added after the one that raised do not receive that event.
 
 Catch exceptions inside any observer that must not affect the workflow.

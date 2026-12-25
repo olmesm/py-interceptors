@@ -21,7 +21,7 @@ four matching class attributes, all required:
 | `collect_type` | what the mapped chain returns per item; what `collect` receives |
 | `output_type` | what `collect` (or `error`) returns to the next step |
 
-It has three methods:
+It has four methods:
 
 - `stream(ctx)` returns the items, as any iterable or, under `run_async` or
   `run_blocking`, an async iterable (an `async def` generator works). The
@@ -33,9 +33,13 @@ It has three methods:
 - `error(ctx, err)` runs when `stream`, any mapped item, or `collect` raises.
   `ctx` is the stage's input. Whatever `error` returns becomes the stage's
   result and the workflow continues with it; the default re-raises `err`.
+- `cleanup()` runs last, once `stream` has been called, whether the stage
+  succeeded, failed or was cancelled. Close files and cursors that `stream`
+  opened here; the rules are those of
+  [interceptor cleanup](interceptor-lifecycle.md#cleanup).
 
 `stream` and `collect` must be overridden. There is no `leave` stage. Any of
-the three methods may be `async def`.
+the four methods may be `async def`.
 
 ## Building a stream stage
 
@@ -108,9 +112,11 @@ To run several steps per item, map a chain:
 interceptor class passed to `.map(...)` is wrapped in a chain named
 `stream-map`, which is the name observers see in `ExecutionEvent.path`.
 
-`StreamChain` has no `.provide(...)`. Mapped steps resolve dependencies from
-the chains around the stream stage, or from a mapped chain that calls
-`.provide(...)` itself.
+A `StreamInterceptor` declares [dependencies](dependencies.md) like any other
+interceptor. `StreamChain` has no `.provide(...)` and `.stream(...)` takes no
+keyword arguments, so supply them with `.provide(...)` on a chain around the
+stage. Mapped steps resolve theirs from the same chains, or from a mapped chain
+that calls `.provide(...)` itself.
 
 ## Validation
 

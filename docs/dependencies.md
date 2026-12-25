@@ -86,15 +86,16 @@ value provided by an inner chain shadows the same name provided further out.
 
 ## What counts as a dependency
 
-An attribute of an interceptor class is an injectable dependency when:
+An attribute of an `Interceptor` or `StreamInterceptor` class is an injectable
+dependency when:
 
 - It has a class-level type annotation, on the class or a base class.
-- Its name is not one of the reserved fields `name`, `input_type` and
-  `output_type`.
+- Its name is not one of the reserved fields `name`, `input_type`,
+  `output_type`, `emit_type` and `collect_type`.
 - Its name does not start with an underscore.
 - The annotation is not a `ClassVar`.
 
-If the class or a base class (other than `Interceptor` itself) also assigns a
+If the class or a base class of your own also assigns a
 value, the dependency is optional: nothing is raised when no binding is
 found, and both `.use(Cls, attr=...)` and `.provide(...)` can replace the
 default.
@@ -113,8 +114,10 @@ class AuditLog(Interceptor[Request, Request]):
 
 ## Matching values to annotations
 
-A value matches an annotation when its class is a subclass of the annotated
-class. Unions match when the value matches any member, so `logger: Logger |
+A value matches a class when `isinstance(value, cls)` is true, so
+`Mock(spec=Logger)` passes as a `Logger`. A value matches a `Protocol` when it
+has all of its members, whether or not the protocol is `runtime_checkable`.
+Unions match when the value matches any member, so `logger: Logger |
 None` accepts a `Logger` or `None`. Such a dependency is still required unless
 the class gives it a default, so bind or provide `None` explicitly when that
 is the value you want.
@@ -122,10 +125,9 @@ is the value you want.
 their origin only: `items: list[int]` accepts any `list`, and
 `items: Sequence[int]` accepts a `list` or a `tuple`.
 
-Annotations are evaluated with `typing.get_type_hints`. If that fails, for
-example because the annotation names a type imported only under
-`if TYPE_CHECKING:`, the annotations stay strings. A dependency with a string
-annotation is matched by name only, and its value's type is not checked.
+An annotation that cannot be evaluated, for example because it names a type
+imported only under `if TYPE_CHECKING:`, is matched by name only, and its
+value's type is not checked. Other annotations of the class are unaffected.
 
 ## Several dependencies of the same type
 
