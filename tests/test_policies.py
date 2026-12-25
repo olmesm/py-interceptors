@@ -467,5 +467,6 @@ def test_async_fan_out_cancels_running_siblings_on_the_first_failure() -> None:
     assert [(e.step, e.stage, type(e.error)) for e in events] == [
         ("Fan", "stream", type(None)),
         ("FailFirstHoldRest", "enter", ValueError),
+        *[("FailFirstHoldRest", "enter", asyncio.CancelledError)] * 3,
         ("Fan", "error", ValueError),
     ]

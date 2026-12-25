@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterator, Mapping
+from typing import Any, cast
 
 from py_interceptors.chains import (
     BoundInterceptor,
@@ -22,10 +22,14 @@ from py_interceptors.errors import (
 )
 from py_interceptors.interceptors import (
     Interceptor,
-    InterceptorCls,
     StreamInterceptor,
 )
-from py_interceptors.policies import AsyncPolicy, Policy
+from py_interceptors.policies import (
+    AsyncPolicy,
+    Policy,
+    ThreadPolicy,
+    ThreadPoolPolicy,
+)
 from py_interceptors.types import TypeSpec, _is_assignable, _matches, _type_name
 
 
@@ -261,50 +265,91 @@ def _validate_policy(policy: Policy | None, policies: dict[str, Policy]) -> None
         )
 
 
-def _chain_is_async(chain: Chain[Any, Any]) -> bool:
-    if isinstance(chain.policy, AsyncPolicy):
-        return True
-    return _chain_body_is_async(chain)
+def _overrides(step: object, method: str) -> bool:
+    """Whether a step, or a step class, defines ``method`` itself."""
+
+    cls = step if isinstance(step, type) else type(step)
+    base = StreamInterceptor if issubclass(cls, StreamInterceptor) else Interceptor
+    return getattr(cls, method) is not getattr(base, method)
 
 
-def _chain_body_is_async(chain: Chain[Any, Any]) -> bool:
-    for item in chain.items:
-        if isinstance(item, Chain):
-            if _chain_is_async(item):
-                return True
-            continue
-
-        if isinstance(item, StreamChain):
-            if isinstance(item.policy, AsyncPolicy) or _stream_chain_body_is_async(
-                item
-            ):
-                return True
-            continue
-
-        step_cls = _interceptor_cls_of(item)
-        if step_cls is not None and _interceptor_cls_is_async(step_cls):
-            return True
-
-    return False
-
-
-def _stream_chain_body_is_async(
-    stream_chain: StreamChain[Any, Any, Any, Any],
-) -> bool:
-    opener = stream_chain.opener
-    if opener is None or stream_chain.processor is None:
-        return False
-    if any(
-        _is_async_callable(getattr(opener, method))
-        for method in ("stream", "collect", "error")
-    ):
-        return True
-    return _chain_is_async(stream_chain.processor)
-
-
-def _interceptor_cls_is_async(step_cls: InterceptorCls[Any, Any]) -> bool:
-    return (
-        _is_async_callable(step_cls.enter)
-        or _is_async_callable(step_cls.leave)
-        or _is_async_callable(step_cls.error)
+def _async_stages(step_cls: _StepCls) -> list[str]:
+    names = (
+        ("stream", "collect", "error", "cleanup")
+        if issubclass(step_cls, StreamInterceptor)
+        else ("enter", "leave", "error", "cleanup")
     )
+    return [name for name in names if _is_async_callable(getattr(step_cls, name))]
+
+
+def _children(
+    node: Chain[Any, Any] | StreamChain[Any, Any, Any, Any],
+) -> list[object]:
+    """The step classes and nested chains directly inside ``node``."""
+
+    if isinstance(node, StreamChain):
+        return [part for part in (node.opener, node.processor) if part is not None]
+    return [
+        item.interceptor_type if isinstance(item, BoundInterceptor) else item
+        for item in node.items
+    ]
+
+
+def _async_reason(
+    node: Chain[Any, Any] | StreamChain[Any, Any, Any, Any],
+) -> str | None:
+    """Why ``node`` needs an event loop, or None when it does not."""
+
+    if isinstance(node.policy, AsyncPolicy):
+        return f"{node.name!r} is placed on an AsyncPolicy"
+    for child in _children(node):
+        if isinstance(child, Chain | StreamChain):
+            if reason := _async_reason(child):
+                return reason
+        elif stages := _async_stages(cast(_StepCls, child)):
+            return f"{cast(_StepCls, child).__name__}.{stages[0]} is async"
+    return None
+
+
+def _stays_on(
+    node: Chain[Any, Any] | StreamChain[Any, Any, Any, Any], policy: Policy
+) -> bool:
+    """Whether everything in ``node`` is sync and stays under ``policy``."""
+
+    if node.policy not in (None, policy):
+        return False
+    return all(
+        _stays_on(child, policy)
+        if isinstance(child, Chain | StreamChain)
+        else not _async_stages(cast(_StepCls, child))
+        for child in _children(node)
+    )
+
+
+def _placement_warnings(
+    node: Chain[Any, Any] | StreamChain[Any, Any, Any, Any],
+    inherited: Policy | None,
+    path: tuple[str, ...],
+) -> Iterator[str]:
+    """Placements that run, but break steps that keep loop-bound objects."""
+
+    policy = node.policy or inherited
+    path = (*path, node.name)
+    for child in _children(node):
+        if isinstance(child, Chain | StreamChain):
+            yield from _placement_warnings(child, policy, path)
+            continue
+        step_cls = cast(_StepCls, child)
+        stages = _async_stages(step_cls)
+        if len(stages) < 2 or not isinstance(policy, ThreadPolicy | ThreadPoolPolicy):
+            continue
+        yield (
+            f"{step_cls.__name__} in {' > '.join(path)} has async "
+            f"{' and '.join(stages)} under {type(policy).__name__}({policy.name!r}), "
+            "where every async stage gets its own event loop. A client, lock or "
+            f"connection opened in {stages[0]} will not work in {stages[-1]}. Put the "
+            "step in a child chain with .on(AsyncPolicy()), or with "
+            ".on(AsyncPolicy('io', isolated=True)) to keep it off the caller's loop. "
+            "If its stages share nothing like that, silence this with "
+            "warnings.filterwarnings('ignore', category=PlacementWarning)."
+        )

@@ -7,6 +7,7 @@ from py_interceptors.errors import (
     DependencyTypeError,
     ExecutionError,
     MissingDependencyError,
+    PlacementWarning,
     UnknownDependencyError,
     ValidationError,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "Interceptor",
     "MissingDependencyError",
     "Observer",
+    "PlacementWarning",
     "Policy",
     "Runtime",
     "StreamChain",

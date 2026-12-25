@@ -38,3 +38,12 @@ class DependencyTypeError(DependencyError):
     """Raised when a bound or resolved value is incompatible with the declared type."""
 
     pass
+
+
+class PlacementWarning(UserWarning):
+    """
+    Issued by ``compile`` for a step that works only if its stages share
+    nothing tied to an event loop, because its policy gives each its own.
+    """
+
+    pass

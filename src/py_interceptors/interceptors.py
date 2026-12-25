@@ -13,7 +13,7 @@ class Interceptor[TIn, TOut]:
     Declare the runtime types the step accepts and returns with
     ``input_type`` and ``output_type``. Override ``enter`` for forward
     execution, and optionally override ``leave`` and ``error`` for unwind
-    behavior.
+    behavior and ``cleanup`` to release what ``enter`` acquired.
 
     Example:
         >>> from py_interceptors import Interceptor
@@ -41,6 +41,10 @@ class Interceptor[TIn, TOut]:
 
     def error(self, ctx: TIn | TOut, err: Exception) -> MaybeAwaitable[TOut]:
         raise err
+
+    def cleanup(self) -> MaybeAwaitable[None]:
+        """Release what this step holds; runs last, however the step ended."""
+        return None
 
 
 class StreamInterceptor[TIn, TEmit, TCollect, TOut]:
@@ -115,6 +119,10 @@ class StreamInterceptor[TIn, TEmit, TCollect, TOut]:
 
     def error(self, ctx: TIn, err: Exception) -> MaybeAwaitable[TOut]:
         raise err
+
+    def cleanup(self) -> MaybeAwaitable[None]:
+        """Release what this step holds; runs last, however the step ended."""
+        return None
 
 
 type InterceptorCls[TIn, TOut] = type[Interceptor[TIn, TOut]]

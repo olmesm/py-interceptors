@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from py_interceptors.chains import Chain
 from py_interceptors.errors import ExecutionError
 from py_interceptors.types import TypeSpec, _matches, _type_name
+from py_interceptors.validation import _async_reason
 
 if TYPE_CHECKING:
     from py_interceptors.runtime import Runtime
@@ -30,15 +31,19 @@ class CompiledPlan[TIn, TOut]:
         """Run this plan synchronously when it contains no async work."""
         if self.is_async:
             raise ExecutionError(
-                "This plan contains async segments or async steps; use run_async(...)"
+                f"run_sync cannot run chain {self.root.name!r}: "
+                f"{_async_reason(self.root)}. From sync code use run_blocking(...); "
+                "from async code use run_async(...)"
             )
         self._validate_payload(payload)
-        return self.runtime._run_chain_sync(self.root, payload, None)
+        scope = self.runtime._new_scope(sync_only=True)
+        return cast(TOut, self.runtime._run_node_sync(self.root, payload, scope))
 
     async def run_async(self, payload: TIn) -> TOut:
         """Run this plan asynchronously."""
         self._validate_payload(payload)
-        return await self.runtime._run_chain_async(self.root, payload, None)
+        scope = self.runtime._new_scope(sync_only=False)
+        return cast(TOut, await self.runtime._run_node_async(self.root, payload, scope))
 
     def _validate_payload(self, payload: object) -> None:
         if not _matches(payload, self.input_spec):
