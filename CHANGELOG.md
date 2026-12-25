@@ -2,6 +2,27 @@
 
 <!-- version list -->
 
+## v0.3.0 (2026-12-25)
+
+### Bug Fixes
+
+- free payloads as soon as a step or a failed run is done with them ([`4455672`](https://github.com/olmesm/py-interceptors/commit/4455672f78fb7beb38514f7b693a3ed3b27bce48))
+- run a blocking call from a pool stage on the worker it already has ([`9d85683`](https://github.com/olmesm/py-interceptors/commit/9d85683718cf7c29c9f7bcb2448d1a153df6c205))
+- keep the __cause__ of a failed fan-out item ([`9ed1abf`](https://github.com/olmesm/py-interceptors/commit/9ed1abf5a32b17cc8f7859ea1455920be633d2cc))
+- resolve and inject the dependencies of stream interceptors ([`6d66ce1`](https://github.com/olmesm/py-interceptors/commit/6d66ce121f8eabd7f7ddaba08705fc3a76a0d01a))
+- catch wrong payloads in type checkers and accept more types at compile ([`8ebc3a9`](https://github.com/olmesm/py-interceptors/commit/8ebc3a9764b7c4b144a1a2707c28eb36678c8806))
+
+### Documentation
+
+- license the project under MIT ([`c0167c1`](https://github.com/olmesm/py-interceptors/commit/c0167c1d426a191fab57d26f850cbaecb0a9aee5))
+- show how to fan out over large items without holding them all ([`eeeda1c`](https://github.com/olmesm/py-interceptors/commit/eeeda1c339a02a3942f1c8af3e48f3683f5e4675))
+- list the guarantees and document cleanup, nesting and cancellation ([`dc589cd`](https://github.com/olmesm/py-interceptors/commit/dc589cd708fe5713bae8df43d9f8fab993a556a7))
+
+### Features
+
+- check values against declared types with Runtime(check_types=True) ([`c9c61d2`](https://github.com/olmesm/py-interceptors/commit/c9c61d232a43c139c05012c5090a5e4a9a0f7d18))
+- add a cleanup stage and run any nesting of policies without deadlocks ([`c6e4729`](https://github.com/olmesm/py-interceptors/commit/c6e4729e337748f799a6bf18fa54dcbd5d27e705))
+
 ## v0.2.1 (2026-10-06)
 
 ### Bug Fixes
