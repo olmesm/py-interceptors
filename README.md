@@ -177,3 +177,7 @@ Everything below is importable from `py_interceptors`.
 
 Each example has a test under `tests/`, so `uv run pytest` runs all of them.
 The FastAPI example needs the dev dependencies (`uv sync`).
+
+## License
+
+[MIT](LICENSE)

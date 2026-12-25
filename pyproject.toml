@@ -3,6 +3,8 @@ name = "py-interceptors"
 version = "0.2.1"
 description = "Composable typed interceptor workflows for Python"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Oliver Smit", email = "16165237+olmesm@users.noreply.github.com" }
 ]
