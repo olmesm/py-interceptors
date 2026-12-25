@@ -1,49 +1,51 @@
 class ValidationError(Exception):
-    """Raised when chain structure, metadata, or policy declarations are invalid."""
+    """The workflow doesn't fit together. Raised before anything runs."""
 
     pass
 
 
 class ExecutionError(Exception):
-    """Raised when a validated workflow cannot be executed as requested."""
+    """The workflow is valid, but it can't run the way you asked."""
 
     pass
 
 
 class DependencyError(ValidationError):
-    """Base class for dependency-resolution failures detected during validation."""
+    """A dependency can't be resolved. Catch this one to catch all four of them."""
 
     pass
 
 
 class UnknownDependencyError(DependencyError):
-    """Raised when ``.use(Cls, name=...)`` binds a name not declared on ``Cls``."""
+    """``.use(Cls, name=...)`` was given a name that ``Cls`` doesn't declare."""
 
     pass
 
 
 class MissingDependencyError(DependencyError):
-    """Raised when a declared dependency cannot be resolved from any ancestor."""
+    """Nobody provides a dependency, and it has no default."""
 
     pass
 
 
 class AmbiguousDependencyError(DependencyError):
-    """Raised when type-only resolution finds multiple candidates at the same chain."""
+    """A chain provides several values of the right type, and none by name."""
 
     pass
 
 
 class DependencyTypeError(DependencyError):
-    """Raised when a bound or resolved value is incompatible with the declared type."""
+    """A dependency was given a value of the wrong type."""
 
     pass
 
 
 class PlacementWarning(UserWarning):
     """
-    Issued by ``compile`` for a step that works only if its stages share
-    nothing tied to an event loop, because its policy gives each its own.
+    A step will run, but probably not the way you want.
+
+    Its policy gives every async stage an event loop of its own, so the stages can't
+    share a client, a lock or a connection. If yours don't, you can silence this.
     """
 
     pass

@@ -1,4 +1,12 @@
-"""Public API for composing and running typed interceptor workflows."""
+"""
+Typed workflows, built from interceptors.
+
+Describe each step once as an ``Interceptor``, put steps together with ``chain``, and
+run them with a ``Runtime``. Everything you need can be imported from here.
+
+New here? Start with the Get Started guide:
+https://github.com/olmesm/py-interceptors/blob/main/docs/tutorials/get-started.md
+"""
 
 from py_interceptors.chains import Chain, StreamChain, chain, stream_chain
 from py_interceptors.errors import (

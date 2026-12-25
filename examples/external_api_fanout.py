@@ -1,3 +1,14 @@
+"""
+Call an external API for many customers at once.
+
+In this example we turn a list of ids into one call for each of them, and the answers
+into a report. All the calls run at the same time, on an event loop of their own.
+
+For a limit on the number of open calls, see ``docs/how-to/call-external-apis.md``.
+
+Run it with ``uv run python -m examples.external_api_fanout``.
+"""
+
 import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -46,8 +57,8 @@ class SplitCustomerIds(
     def collect(
         self, ctx: list[int], items: Iterable[CustomerProfile]
     ) -> CustomerReport:
-        # The async map preserves item order; sorting here shows that collect
-        # owns the final ordering regardless.
+        # We get these in the order of the ids, whichever answer came first.
+        # A report by customer number is nicer to read, so we sort them.
         profiles = sorted(items, key=lambda profile: profile.customer_id)
         premium = sum(1 for profile in profiles if profile.tier == "premium")
         return CustomerReport(profiles, premium)
@@ -58,12 +69,12 @@ class FetchCustomerProfile(Interceptor[int, CustomerProfile]):
     output_type = CustomerProfile
 
     async def enter(self, ctx: int) -> CustomerProfile:
-        await asyncio.sleep(0)
+        await asyncio.sleep(0)  # stands in for the HTTP call
         return FAKE_API.get(ctx, CustomerProfile(ctx, "Unknown", "standard"))
 
 
-# An isolated policy runs every fetch on one runtime-owned loop thread, so the
-# fan-out never blocks the caller's loop and a shared API client could live there.
+# `isolated` gives the calls an event loop on a thread of their own. They won't hold up
+# the loop of your application, and they can all share one API client.
 customer_api = AsyncPolicy("customer-api", isolated=True)
 
 fetch_customer = (
@@ -74,7 +85,7 @@ fanout_stage = (
     stream_chain("customer fanout").stream(SplitCustomerIds).map(fetch_customer).build()
 )
 
-# Runtime.run_* take a Chain, so the lone stream stage is wrapped in one.
+# A stream chain is a step like any other, so we put it in a chain to run it
 workflow = chain("customer report").use(fanout_stage).build()
 
 

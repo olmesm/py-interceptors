@@ -15,10 +15,10 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class CompiledPlan[TIn, TOut]:
     """
-    Validated executable workflow plan.
+    A chain that has been checked, and is ready to run.
 
-    Plans are produced by ``Runtime.compile(...)`` and keep the validated root
-    chain, input/output type specs, and whether async execution is required.
+    You get one from ``Runtime.compile(...)``. It knows which types go in and come
+    out, and whether it needs an event loop.
     """
 
     runtime: Runtime
@@ -28,7 +28,7 @@ class CompiledPlan[TIn, TOut]:
     is_async: bool
 
     def run_sync(self, payload: TIn) -> TOut:
-        """Run this plan synchronously when it contains no async work."""
+        """Run this plan on the calling thread. It can't have any async steps."""
         if self.is_async:
             raise ExecutionError(
                 f"run_sync cannot run chain {self.root.name!r}: "
@@ -40,7 +40,7 @@ class CompiledPlan[TIn, TOut]:
         return cast(TOut, self.runtime._run_node_sync(self.root, payload, scope))
 
     async def run_async(self, payload: TIn) -> TOut:
-        """Run this plan asynchronously."""
+        """Run this plan from async code."""
         self._validate_payload(payload)
         scope = self.runtime._new_scope(sync_only=False)
         return cast(TOut, await self.runtime._run_node_async(self.root, payload, scope))

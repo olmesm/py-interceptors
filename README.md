@@ -1,27 +1,53 @@
 # py-interceptors
 
-> Compose typed chains of interceptors with `enter`, `leave` and `error`
-> stages, then choose per chain with `.on(policy)` whether it runs on the
-> caller's thread, a named thread, a worker pool or an event loop. The
-> interceptor classes stay the same whichever policy you pick.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)
 
-The enter/leave/error model follows the interceptors of Clojure's Pedestal
-library. Each interceptor declares `input_type` and `output_type`, and
-`Runtime.compile(...)` checks that every step accepts what the previous step
-returns and that every declared dependency resolves before anything runs.
-[Guarantees](docs/guarantees.md) lists what the library promises and what it
-does not.
-Stream stages split one value into many items, run each item through a child
-chain, and collect the results.
+Welcome! Here you will find everything you need to know to get started with and use py-interceptors.
 
-## Install
+py-interceptors is a small, typed library for building workflows in Python. You describe each step once.
+We check that the steps fit together, unwind them when something fails, and run them on the thread, pool
+or event loop that you choose.
 
-py-interceptors requires Python 3.12 or newer and has no runtime
-dependencies.
+**Write the step once, place it later.**
 
-Releases are built and published by this repository's release workflow
-(`.github/workflows/ci.yml`). Until the package appears on PyPI, install it
-from GitHub:
+```python
+from py_interceptors import Interceptor, Runtime, chain
+
+
+class Normalize(Interceptor[str, str]):
+    input_type = str
+    output_type = str
+
+    def enter(self, ctx: str) -> str:
+        return ctx.strip().title()
+
+
+class Greet(Interceptor[str, str]):
+    input_type = str
+    output_type = str
+
+    def enter(self, ctx: str) -> str:
+        return f"Hello, {ctx}"
+
+
+greeting = chain("greeting").use(Normalize).use(Greet).build()
+
+with Runtime() as runtime:
+    print(runtime.run_sync(greeting, " ada "))
+    # => Hello, Ada
+```
+
+## Dive In
+
+- [What is py-interceptors?](docs/topics/what-is-py-interceptors.md)
+- [Get Started](docs/tutorials/get-started.md)
+
+## Installation
+
+You need Python 3.12 or newer. There are no other dependencies.
+
+We aren't on PyPI yet, so install it from GitHub:
 
 ```bash
 uv add git+https://github.com/olmesm/py-interceptors
@@ -29,154 +55,82 @@ uv add git+https://github.com/olmesm/py-interceptors
 pip install git+https://github.com/olmesm/py-interceptors
 ```
 
-## Quick example
+## About the Documentation
 
-```python
-from dataclasses import dataclass
+The [Get Started](docs/tutorials/get-started.md) **Tutorial** introduces you to the core concepts, like
+interceptors, chains and policies. It's a great place to start if you are new here.
 
-from py_interceptors import Interceptor, Runtime, chain
+---
 
+[**Topics**](#topics) explain one concept at a time. They are **understanding-oriented**, and perfect for
+finding out what you can do and why it works the way it does.
 
-@dataclass
-class GreetingRequest:
-    name: str
+---
 
+[**How-to**](#how-to) guides are **goal-oriented** recipes for things that many applications need.
 
-@dataclass
-class GreetingResponse:
-    body: str
+---
 
+[**Reference**](#reference) documentation is **information-oriented**. Go there when you know what you're
+looking for.
 
-class NormalizeName(Interceptor[GreetingRequest, GreetingRequest]):
-    input_type = GreetingRequest
-    output_type = GreetingRequest
+---
 
-    def enter(self, ctx: GreetingRequest) -> GreetingRequest:
-        return GreetingRequest(name=ctx.name.strip().title())
+The code in this documentation runs as a part of our tests, so what you read is what you get.
 
+## Topics
 
-class RenderGreeting(Interceptor[GreetingRequest, GreetingResponse]):
-    input_type = GreetingRequest
-    output_type = GreetingResponse
+### About py-interceptors
 
-    def enter(self, ctx: GreetingRequest) -> GreetingResponse:
-        return GreetingResponse(body=f"Hello, {ctx.name}")
+- [What is py-interceptors?](docs/topics/what-is-py-interceptors.md)
+- [Design Principles](docs/topics/design-principles.md)
+- [Guarantees](docs/topics/guarantees.md)
 
+### Building workflows
 
-workflow = (
-    chain("greeting")
-    .use(NormalizeName)
-    .use(RenderGreeting)
-    .build()
-)
+- [Interceptors](docs/topics/interceptors.md)
+- [Chains](docs/topics/chains.md)
+- [Streams](docs/topics/streams.md)
+- [Dependencies](docs/topics/dependencies.md)
+- [Error Handling](docs/topics/error-handling.md)
 
-with Runtime() as runtime:
-    result = runtime.run_sync(workflow, GreetingRequest(" ada "))
+### Running workflows
 
-assert result == GreetingResponse(body="Hello, Ada")
-```
+- [Runtime](docs/topics/runtime.md)
+- [Policies](docs/topics/policies.md)
+- [Observability](docs/topics/observability.md)
 
-Build workflows with `chain(...)` and `stream_chain(...)`: mypy infers the
-input and output types as each step is added. `Chain[...]` and
-`StreamChain[...]` can also be constructed directly when you write the type
-parameters yourself.
+### Development
 
-## Mental model
+- [Project Structure](docs/topics/project-structure.md)
+- [Testing](docs/topics/testing.md)
 
-A chain passes one value, `ctx`, through its interceptors:
+## How-to
 
-```text
-ctx -> Interceptor -> Interceptor -> result
-```
+- [Use it with FastAPI](docs/how-to/use-with-fastapi.md)
+- [Call external APIs](docs/how-to/call-external-apis.md)
+- [Work through large data](docs/how-to/work-through-large-data.md)
 
-Each interceptor may define:
+### Examples
 
-- `enter(ctx)`: forward execution, in chain order
-- `leave(ctx)`: unwind in reverse order after success
-- `error(ctx, err)`: unwind in reverse order after a failure
-- `cleanup()`: release what `enter` acquired; runs last however the step ended,
-  including after a cancellation
+Complete programs that you can run and take apart. Clone the repository, and try
+`uv run python -m examples.csv_import_pipeline`.
 
-A stream stage expands one value into many items, runs each item through a
-child chain, then collects the results back into one value:
+- [CSV import](examples/csv_import_pipeline.py) | Check every row, and keep the bad ones as values
+- [External API fan-out](examples/external_api_fanout.py) | Many async calls, on an event loop of their own
+- [Cities to continents](examples/cities_countries_continents.py) | From a thread to the event loop, and back
+- [FastAPI](examples/fastapi_pipeline.py) | One workflow behind an `async def` and a `def` route
 
-```text
-ctx -> stream() -> items -> child chain per item -> collect() -> result
-```
+## Reference
 
-Add a policy with `.on(...)` when a chain needs a named thread lane, a worker
-pool, or an event loop. A chain without a policy inherits its parent's.
+- [API Reference](docs/reference/api.md)
+- [Glossary](docs/reference/glossary.md)
+- [Changelog](CHANGELOG.md)
 
-## When to use what
+## Getting help
 
-| Need | Use |
-| --- | --- |
-| One-in, one-out step | `Interceptor` |
-| Split and merge data | `StreamInterceptor` |
-| Compose workflow steps | `chain(...)` |
-| Compose a stream stage | `stream_chain(...)` |
-| Run a sync-only workflow | `Runtime.run_sync(...)` |
-| Run a workflow from async code | `await Runtime.run_async(...)` |
-| Run an async workflow from sync code with no running event loop, such as a sync FastAPI route | `Runtime.run_blocking(...)` |
-| Validate a workflow before the first request | `Runtime.compile(...)` |
-| Check every value against the declared types, in tests or while exploring | `Runtime(check_types=True)` |
-| Control placement | `ThreadPolicy`, `ThreadPoolPolicy`, `AsyncPolicy` |
-
-## Public API
-
-Everything below is importable from `py_interceptors`.
-
-| Name | What it is |
-| --- | --- |
-| `Interceptor`, `StreamInterceptor` | Base classes for steps and stream stages |
-| `chain`, `stream_chain` | Typed builders |
-| `Chain`, `StreamChain` | The immutable chain types the builders return |
-| `Runtime` | Compiles and runs chains; owns threads, event loops and the plan cache |
-| `CompiledPlan` | Returned by `Runtime.compile(...)`; has `run_sync` and `run_async` |
-| `ThreadPolicy`, `ThreadPoolPolicy`, `AsyncPolicy` | Placement policies for `.on(...)` |
-| `Policy` | Type alias for the union of the three policies |
-| `ExecutionEvent`, `Observer` | Observer payload and callback type for `Runtime.add_observer(...)` |
-| `ValidationError` | Raised by `compile` for type-flow, metadata, stream-shape and policy-name problems |
-| `DependencyError` | Subclass of `ValidationError`; base of the four dependency errors |
-| `UnknownDependencyError`, `DependencyTypeError`, `MissingDependencyError`, `AmbiguousDependencyError` | Dependency failures, described in [Dependencies](docs/dependencies.md) |
-| `ExecutionError` | Raised when a valid plan cannot run as asked, for example `run_sync` on a plan with async steps |
-| `PlacementWarning` | Issued by `compile` for a policy that breaks steps which keep loop-bound objects |
-
-## Deeper docs
-
-- [Guarantees](docs/guarantees.md): what holds whichever policies you choose,
-  what does not, and what to do instead.
-- [Interceptor lifecycle](docs/interceptor-lifecycle.md): `enter`, `leave`,
-  `error`, `cleanup`, unwind order, metadata, and chain composition.
-- [Stream interceptors](docs/stream-interceptors.md): `stream`, `collect`,
-  `error`, and building stream stages with `stream_chain(...)`.
-- [Runtime and policies](docs/runtime-and-policies.md): `run_sync`,
-  `run_async`, `run_blocking`, compilation and caching, policies, nesting,
-  cancellation, runtime type checks, and stream fan-out concurrency.
-- [Dependencies](docs/dependencies.md): declaring interceptor dependencies,
-  binding them with `.use(Cls, **kwargs)`, and supplying them with
-  `.provide(...)`.
-- [Observability](docs/observability.md): execution events, observers, and
-  exception notes.
-- [Organizing workflows](docs/organizing-workflows.md): a suggested package
-  layout for larger projects.
-
-## Examples
-
-- [csv_import_pipeline.py](examples/csv_import_pipeline.py): sync stream
-  split/map/collect, with `AcceptedRow | RejectedRow` as the collect type.
-- [external_api_fanout.py](examples/external_api_fanout.py): async fan-out
-  through an isolated `AsyncPolicy`.
-- [cities_countries_continents.py](examples/cities_countries_continents.py):
-  a stream stage inside a
-  `ThreadPolicy -> AsyncPolicy -> ThreadPolicy` workflow.
-- [fastapi_pipeline.py](examples/fastapi_pipeline.py): one workflow behind an
-  `async def` route that calls `run_async` and a `def` route that calls
-  `run_blocking`, with the runtime opened in the app lifespan and an error
-  boundary that maps known errors to HTTP responses and re-raises the rest.
-
-Each example has a test under `tests/`, so `uv run pytest` runs all of them.
-The FastAPI example needs the dev dependencies (`uv sync`).
+Something not working, or not clear? Open an [issue](https://github.com/olmesm/py-interceptors/issues).
+Unclear documentation is a bug too.
 
 ## License
 

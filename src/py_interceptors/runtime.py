@@ -58,11 +58,10 @@ _PACKAGE_DIR = os.path.dirname(__file__)
 @dataclass(frozen=True, slots=True)
 class ExecutionEvent:
     """
-    Observer payload emitted after each interceptor stage.
+    What an observer receives after every stage: what ran, where, and for how long.
 
-    Events include the execution id, current chain path, stage name, step name,
-    effective policy label, thread name, elapsed time, and optional error. The
-    error is a ``CancelledError`` when the stage was cancelled.
+    ``error`` is what the stage raised, or ``None``. For a cancelled stage that's a
+    ``CancelledError``. The values that flow through the chain are never in here.
     """
 
     execution_id: int
@@ -359,16 +358,14 @@ class _AsyncPortalRunner:
 @dataclass(slots=True)
 class Runtime:
     """
-    Validate, compile, and execute interceptor workflows.
+    Checks your chains, runs them, and owns the threads that they run on.
 
-    Use one ``Runtime`` per application boundary or test. The runtime owns
-    compiled-plan caches, observer callbacks, thread pools, thread lanes, and
-    isolated async portals.
+    You'll usually have one per application, and one per test. Use it in a ``with``
+    block, or an ``async with`` block, so that the threads are stopped at the end.
 
-    With ``check_types=True`` every value a step receives and returns is
-    checked against the types the step declares, and a mismatch raises
-    ``ExecutionError`` naming the step. It is off by default because it costs
-    an extra check per stage; turn it on in tests and while exploring.
+    With ``check_types=True``, we check every value that a step receives and returns
+    against the types that it declares. It's off by default because it adds work to
+    every stage. Turn it on in your tests, and while you're trying things out.
 
     Example:
         >>> from py_interceptors import Interceptor, Runtime, chain
@@ -423,12 +420,12 @@ class Runtime:
     )
 
     def add_observer(self, observer: Observer) -> Self:
-        """Register an observer callback and return this runtime."""
+        """Call ``observer`` after every stage. Returns this runtime."""
         self._observers.append(observer)
         return self
 
     async def shutdown_async(self, wait: bool = True) -> None:
-        """Shutdown runtime-owned resources from async code."""
+        """Do what ``shutdown`` does, without blocking your event loop."""
         await asyncio.to_thread(self.shutdown, wait)
 
     def __enter__(self) -> Self:
@@ -459,7 +456,13 @@ class Runtime:
         *,
         initial: TypeSpec | None = None,
     ) -> CompiledPlan[TIn, TOut]:
-        """Validate and cache an executable plan for ``chain``."""
+        """
+        Check ``chain`` without running it, and return a plan that you can run.
+
+        ``initial`` is the type that you're going to pass in. The ``run_*`` methods
+        do this for you, so the reason to call it yourself is to find out about
+        problems when your application starts.
+        """
         if not isinstance(chain, Chain):
             raise ValidationError(
                 f"Runtime expects a Chain but received {type(chain).__name__}; "
@@ -487,12 +490,12 @@ class Runtime:
             return compiled
 
     async def run_async[TIn, TOut](self, chain: Chain[TIn, TOut], payload: TIn) -> TOut:
-        """Compile if needed, then execute ``chain`` asynchronously."""
+        """Run any ``chain`` from async code. Async steps run on your event loop."""
         plan = self.compile(chain, initial=type(payload))
         return await plan.run_async(payload)
 
     def run_sync[TIn, TOut](self, chain: Chain[TIn, TOut], payload: TIn) -> TOut:
-        """Compile if needed, then execute a sync-only ``chain``."""
+        """Run a ``chain`` that has no async steps, and wait for the result."""
         plan = self.compile(chain, initial=type(payload))
         return plan.run_sync(payload)
 
@@ -502,19 +505,14 @@ class Runtime:
         payload: TIn,
     ) -> TOut:
         """
-        Drive an async-capable ``chain`` from a sync caller that has no event loop.
+        Run any ``chain`` from sync code, like a CLI command or a ``def`` route.
 
-        Intended for sync entry points that live on a worker thread, such as a
-        synchronous FastAPI route or a sync framework worker. The chain runs on
-        a long-lived runtime-owned event loop and the calling thread blocks on
-        the result. Thread-policy segments still bounce out to their lanes via
-        ``run_in_executor``; async segments run on the runtime portal loop.
+        We run it on an event loop of our own, and your thread waits for the result.
+        If you call this from a step that's already on a thread or a pool, a sync
+        chain with that same policy runs right where you are.
 
-        Called from a stage that is already on a lane or pool, a sync-only
-        chain under that same policy runs on the worker it was called from.
-
-        Raises ``ExecutionError`` if called from inside a running event loop.
-        For async callers, use ``run_async`` instead.
+        This raises an ``ExecutionError`` on a thread that's already running an event
+        loop. Use ``await runtime.run_async(...)`` there.
         """
         try:
             asyncio.get_running_loop()
@@ -546,7 +544,12 @@ class Runtime:
         return cast(TOut, portal.submit(plan.run_async(payload), context).join())
 
     def get_executor(self, policy: ThreadPolicy | ThreadPoolPolicy) -> Executor:
-        """Return the runtime-owned executor for a thread policy."""
+        """
+        Return the executor behind a thread policy.
+
+        Use it to put something on that thread or pool yourself. The runtime still
+        owns it, so please don't shut it down.
+        """
         return self._executor(policy)
 
     def _executor(self, policy: ThreadPolicy | ThreadPoolPolicy) -> ThreadPoolExecutor:
@@ -572,7 +575,7 @@ class Runtime:
             return executor
 
     def get_async_portal(self, policy: AsyncPolicy) -> _AsyncPortalRunner:
-        """Return the runtime-owned isolated async portal for ``policy``."""
+        """Return the event loop thread behind an isolated ``AsyncPolicy``."""
         if policy.name is None:
             raise ExecutionError("Isolated AsyncPolicy requires a named portal")
         return self._portal(policy.name)
@@ -590,10 +593,10 @@ class Runtime:
 
     def shutdown(self, wait: bool = True) -> None:
         """
-        Shutdown runtime-owned resources and clear compiled-plan caches.
+        Stop the threads and event loops. Leaving a ``with`` block does this for you.
 
-        Runs still going through ``run_blocking`` or an isolated loop are
-        cancelled; with ``wait=True`` they finish their cleanup first.
+        A run that's still going through ``run_blocking`` or an isolated loop is
+        cancelled. With ``wait=True``, it finishes its cleanup first.
         """
         # The loop that run_blocking drives chains on goes first: unwinding
         # them still needs the other loops and the thread lanes.

@@ -1,19 +1,21 @@
 """
-One order workflow behind two FastAPI routes.
+One workflow, behind two FastAPI routes.
 
-``POST /async/orders`` is an ``async def`` route: it awaits ``run_async`` on
-the request loop. ``POST /sync/orders`` is a plain ``def`` route, which
-FastAPI runs on an anyio worker thread; it calls ``run_blocking``, which
-drives the same chain on the runtime's own loop thread and blocks the worker
-until the result is ready. The sync route stands in for any handler that
-cannot be async, and it holds one of anyio's worker tokens (40 by default)
-for the whole chain.
+In this example, an order is authenticated, priced, and turned into a receipt. We use
+the same workflow from both kinds of route:
 
-The receipt records the thread each stage ran on. The two sync stages share
-one ``ThreadPolicy`` lane; the async stage runs on whichever loop drives the
-chain, the request loop under ``run_async`` or the runtime loop under
-``run_blocking``. ``ApiBoundary`` maps known errors to HTTP responses and
-re-raises anything else, so unexpected failures still reach the server log.
+- ``POST /async/orders`` is an ``async def`` route, and awaits ``run_async``
+- ``POST /sync/orders`` is a ``def`` route, and calls ``run_blocking``
+
+The receipt has a trace of the thread that each step ran on, so you can see for
+yourself. The two sync steps share one thread. The async step in between runs on the
+event loop of the request, or on ours if the route is a ``def``.
+
+A ``def`` route holds one of FastAPI's worker threads until the workflow is done, and
+there are 40 of those by default. If you can choose, choose ``async def``.
+
+Run it with ``uv run --with uvicorn uvicorn examples.fastapi_pipeline:app``, or read
+``docs/how-to/use-with-fastapi.md`` to build it step by step.
 """
 
 import asyncio
@@ -66,6 +68,7 @@ def _here(label: str) -> str:
     return f"{label}@{threading.current_thread().name}"
 
 
+# The only step that knows about HTTP. It comes first, so it wraps everything else.
 class ApiBoundary(Interceptor[OrderRequest, OrderRequest]):
     input_type = OrderRequest
     output_type = OrderRequest
@@ -75,6 +78,7 @@ class ApiBoundary(Interceptor[OrderRequest, OrderRequest]):
             raise HTTPException(401, "unauthorized") from err
         if isinstance(err, LookupError):
             raise HTTPException(404, str(err)) from err
+        # We didn't expect this one. Let it through, so that it ends up in the log.
         raise err
 
 
@@ -95,7 +99,7 @@ class LookupPrice(Interceptor[AuthorizedOrder, PricedOrder]):
     output_type = PricedOrder
 
     async def enter(self, ctx: AuthorizedOrder) -> PricedOrder:
-        await asyncio.sleep(0)  # a pricing service call in production
+        await asyncio.sleep(0)  # stands in for a call to the pricing service
         if ctx.item_id not in PRICES:
             raise LookupError(f"unknown item {ctx.item_id}")
         trace = [*ctx.trace, _here("lookup-price")]
@@ -114,6 +118,7 @@ class IssueReceipt(Interceptor[PricedOrder, Receipt]):
         return Receipt(order_id, total, [*ctx.trace, _here("receipt")])
 
 
+# Two chains use this, and it's the same thread for both of them
 cpu = ThreadPolicy("orders-cpu")
 
 workflow = (
@@ -129,6 +134,8 @@ workflow = (
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async with Runtime() as runtime:
+        # If there is something wrong with the workflow, we'd like to know before the
+        # first request
         runtime.compile(workflow, initial=OrderRequest)
         app.state.runtime = runtime
         yield

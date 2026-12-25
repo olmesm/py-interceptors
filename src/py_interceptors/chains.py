@@ -220,12 +220,14 @@ def _item_output_spec(item: object) -> TypeSpec:
 @dataclass(frozen=True, slots=True)
 class Chain[TIn, TOut]:
     """
-    Immutable one-in, one-out workflow composition.
+    A list of steps with a name. It describes a workflow, and doesn't run anything.
 
-    Add interceptor classes, nested chains, or stream chains with ``use``.
-    Each call returns a new chain and preserves the input/output type flow.
-    Dependencies declared on interceptor classes may be bound directly with
-    ``use(Cls, **kwargs)`` or supplied to descendants via ``provide(**kwargs)``.
+    A chain never changes. ``use``, ``on`` and ``provide`` return a new one, so you
+    can keep a base around and build on it.
+
+    You'll usually start with ``chain(...)``, which works out the types for you. If you
+    start from this class, write the same type twice: an empty chain returns what it's
+    given.
 
     Example:
         >>> from py_interceptors import Chain, Interceptor, Runtime
@@ -237,7 +239,7 @@ class Chain[TIn, TOut]:
         ...     def enter(self, ctx: str) -> int:
         ...         return int(ctx)
         ...
-        >>> workflow = Chain[str, int]("parse").use(ParseInt)
+        >>> workflow = Chain[str, str]("parse").use(ParseInt)
         >>> with Runtime() as runtime:
         ...     result = runtime.run_sync(workflow, "42")
         >>> result
@@ -255,19 +257,19 @@ class Chain[TIn, TOut]:
 
     @property
     def items(self) -> tuple[object, ...]:
-        """Workflow items in execution order."""
+        """The steps, in the order that they run."""
         return self._items
 
     @property
     def input_spec(self) -> TypeSpec:
-        """Input type required by the first item, or ``object`` when empty."""
+        """What the first step accepts, or ``object`` if there are no steps."""
         if not self._items:
             return object
         return _item_input_spec(self._items[0])
 
     @property
     def output_spec(self) -> TypeSpec:
-        """Output type produced by the final item, or ``object`` when empty."""
+        """What the last step returns, or ``object`` if there are no steps."""
         if not self._items:
             return object
         return _item_output_spec(self._items[-1])
@@ -289,26 +291,29 @@ class Chain[TIn, TOut]:
     ) -> Chain[TIn, TNext]: ...
 
     def use(self, item: object, **kwargs: object) -> Chain[Any, Any]:
-        """Return a new chain with ``item`` appended.
+        """
+        Add a step: an interceptor class, another chain, or a stream chain.
 
-        When ``item`` is an ``Interceptor`` class and ``kwargs`` are supplied,
-        the kwargs are bound to the interceptor and validated against its
-        declared dependency annotations. ``Chain`` and ``StreamChain`` items
-        do not accept kwargs at the ``use(...)`` site; use ``provide(...)``
-        on the appropriate chain instead.
+        With an interceptor class you can pass values for its dependencies, which we
+        check right away. For a chain or a stream chain, use ``provide(...)``.
         """
 
         return replace(self, _items=(*self._items, _bind_item(item, kwargs)))
 
     def on(self, policy: Policy) -> Self:
-        """Return a new chain that runs under ``policy`` unless overridden."""
+        """
+        Choose where this chain runs.
+
+        This goes for everything inside it that doesn't have a policy of its own.
+        """
         return replace(self, policy=policy)
 
     def provide(self, **kwargs: object) -> Self:
         """
-        Return a new chain that exposes ``kwargs`` to descendants as injectable
-        dependencies. Multiple calls merge with later calls overriding earlier
-        bindings with the same name.
+        Offer values to every step in this chain that has a dependency on them.
+
+        You can call this more than once. If you use a name twice, the later value
+        wins.
         """
 
         if not kwargs:
@@ -321,18 +326,19 @@ class Chain[TIn, TOut]:
         def _accepts(self, payload: TIn) -> None: ...
 
     def build(self) -> Self:
-        """Return this chain; kept so builder-style call sites read the same."""
+        """Return the chain as it is. It's here so that a builder reads like one."""
         return self
 
 
 @dataclass(frozen=True, slots=True)
 class StreamChain[TIn, TEmit, TCollect, TOut]:
     """
-    Immutable stream scope for split/map/collect workflow stages.
+    A ``StreamInterceptor``, together with the chain that runs for each item.
 
-    ``stream`` sets the stream opener. ``map`` sets the child chain or
-    interceptor used for each emitted item. A stream chain is executed by
-    placing it inside a root ``Chain``.
+    A stream chain is a step, and not a workflow. To run one, put it in a chain.
+
+    You'll usually start with ``stream_chain(...)``, which works out the types for
+    you. Use this class directly if you'd rather write them down.
 
     Example:
         >>> from collections.abc import Iterable
@@ -376,28 +382,28 @@ class StreamChain[TIn, TEmit, TCollect, TOut]:
 
     @property
     def input_spec(self) -> TypeSpec:
-        """Input type required by the stream opener, or ``object`` when unset."""
+        """What ``stream`` accepts, or ``object`` if there isn't one yet."""
         if self.opener is None:
             return object
         return self.opener.input_type
 
     @property
     def emit_spec(self) -> TypeSpec:
-        """Type emitted by ``stream(...)``, or ``object`` when unset."""
+        """What ``stream`` emits, or ``object`` if there isn't one yet."""
         if self.opener is None:
             return object
         return self.opener.emit_type
 
     @property
     def collect_spec(self) -> TypeSpec:
-        """Type expected by ``collect(...)``, or ``object`` when unset."""
+        """What ``collect`` receives, or ``object`` if there isn't one yet."""
         if self.opener is None:
             return object
         return self.opener.collect_type
 
     @property
     def output_spec(self) -> TypeSpec:
-        """Output type produced by ``collect(...)``, or ``object`` when unset."""
+        """What ``collect`` returns, or ``object`` if there isn't one yet."""
         if self.opener is None:
             return object
         return self.opener.output_type
@@ -406,7 +412,7 @@ class StreamChain[TIn, TEmit, TCollect, TOut]:
         self,
         opener: StreamInterceptorCls[TIn, TEmit, TCollect, TOut],
     ) -> StreamChain[TIn, TEmit, TCollect, TOut]:
-        """Return a new stream chain with ``opener`` as the stream stage."""
+        """Set the ``StreamInterceptor``. You can only do this once."""
         if self.opener is not None:
             raise ValueError("StreamChain.stream(...) may only be called once")
         if not isinstance(opener, type) or not issubclass(opener, StreamInterceptor):
@@ -428,15 +434,15 @@ class StreamChain[TIn, TEmit, TCollect, TOut]:
     ) -> StreamChain[TIn, TEmit, TCollect, TOut]: ...
 
     def map(self, item: object) -> StreamChain[Any, Any, Any, Any]:
-        """Return a new stream chain with ``item`` mapped over emitted values."""
+        """Set what runs for each item: an interceptor class, or a chain."""
         return replace(self, processor=_normalize_stream_item(item))
 
     def on(self, policy: Policy) -> Self:
-        """Return a new stream chain that runs under ``policy``."""
+        """Choose where this stage runs, and the items with it."""
         return replace(self, policy=policy)
 
     def build(self) -> Self:
-        """Return this stream chain; kept so builder-style call sites read the same."""
+        """Return the chain as it is. It's here so that a builder reads like one."""
         return self
 
 
@@ -517,10 +523,11 @@ class _StreamMapBuilder[TIn, TEmit, TCollect, TOut]:
 
 def chain(name: str) -> _EmptyChainBuilder:
     """
-    Start a typed chain builder.
+    Start a chain. This is where most workflows begin.
 
-    The builder is the preferred way to compose workflows because type
-    checkers can infer the chain input and output as each step is added.
+    Your type checker works out what goes in and what comes out as you add steps, and
+    tells you when two of them don't fit together. The name shows up in errors and
+    events, so pick one that you'd recognize in a log.
 
     Example:
         >>> from py_interceptors import Interceptor, Runtime, chain
@@ -550,11 +557,11 @@ def chain(name: str) -> _EmptyChainBuilder:
 
 def stream_chain(name: str) -> _EmptyStreamChainBuilder:
     """
-    Start a typed stream-chain builder.
+    Start a stream chain, for a step that works on many items.
 
-    Use ``stream(...)`` with a ``StreamInterceptor`` and ``map(...)`` with an
-    interceptor class or child ``Chain``. Place the built stream chain inside a
-    root chain before running it.
+    ``stream(...)`` takes your ``StreamInterceptor``, and ``map(...)`` takes the
+    interceptor class or chain that runs for each item. A stream chain is a step, so
+    put it in a chain to run it.
 
     Example:
         >>> from collections.abc import Iterable

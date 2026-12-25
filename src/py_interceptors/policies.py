@@ -6,9 +6,10 @@ from dataclasses import dataclass
 @dataclass(frozen=True, slots=True)
 class ThreadPolicy:
     """
-    Named single-thread execution lane with affinity/resume semantics.
+    Runs a chain on one thread, that does one thing at a time.
 
-    Chains using the same policy name share one runtime-owned worker lane.
+    Use it for something that has to stay on the same thread, like a SQLite
+    connection. All chains in a runtime that use the same name share the thread.
     """
 
     name: str
@@ -21,9 +22,11 @@ class ThreadPolicy:
 @dataclass(frozen=True, slots=True)
 class ThreadPoolPolicy:
     """
-    Named worker pool.
+    Runs a chain on a pool of up to ``workers`` threads.
 
-    Pools are shared per Runtime instance.
+    Use it for work that blocks, like a database driver. All chains in a runtime
+    that use the same name share the pool, so ``workers`` is a limit on all of them
+    together.
     """
 
     name: str
@@ -39,17 +42,15 @@ class ThreadPoolPolicy:
 @dataclass(frozen=True, slots=True)
 class AsyncPolicy:
     """
-    Run stages on an event loop.
+    Runs a chain on an event loop.
 
-    With ``isolated=False`` (the default) stages run on the loop that is
-    already driving the workflow: the caller's loop under ``run_async``, or
-    the runtime's own loop under ``run_blocking``. A name given here only
-    takes part in the same-name conflict check during validation.
+    By default that's the loop that is already running the workflow: yours with
+    ``run_async``, and one of ours with ``run_blocking``. If you give it a name, we
+    only use that to check that no other policy has the same one.
 
-    With ``isolated=True`` stages run on a runtime-owned event loop in a
-    thread named after the policy. Each Runtime starts one per name on first
-    use, shares it between chains with that name, and stops it in
-    ``shutdown()``. ``isolated=True`` requires a non-empty name.
+    With ``isolated=True``, the chain gets an event loop on a thread of its own. All
+    chains in a runtime that use the same name share it, so this needs a name. Use it
+    to keep a client on one loop, or to keep slow work away from your application.
     """
 
     name: str | None = None

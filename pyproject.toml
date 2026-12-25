@@ -1,7 +1,7 @@
 [project]
 name = "py-interceptors"
 version = "0.3.0"
-description = "Composable typed interceptor workflows for Python"
+description = "Typed workflows, built from interceptors. Write the step once, place it later."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
