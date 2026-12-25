@@ -63,7 +63,7 @@ jobs:
           changelog: true
           commit: true
           tag: true
-          vcs_release: false
+          vcs_release: true
       - if: steps.semrel.outputs.released == 'true'
         run: uv build
       - name: GitHub release
