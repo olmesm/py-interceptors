@@ -32,7 +32,8 @@ everything. To check the values themselves, use
 | The first failure is the one you get: a failing `cleanup` neither replaces it nor swallows a cancellation | `test_cleanup.py` |
 | An exception from a fan-out item keeps its `__cause__` | `test_stream.py` |
 | A stage under a `ThreadPolicy` runs on that policy's thread and no other | `test_policy_matrix.py`, `test_nesting.py` |
-| Nested policies do not deadlock, in any combination, depth or order | `test_nesting.py` |
+| Nested policies do not deadlock on each other's workers, in any combination, depth or order | `test_nesting.py` |
+| A sync chain that a stage runs on its own lane or pool uses the worker the stage already has | `test_nesting.py` |
 | A context variable set in `enter` reaches the steps inside it and the step's own later stages | `test_cleanup.py` |
 | `collect` receives results in the order `stream` emitted the items | `test_stream.py` |
 | Every stage that starts produces one event, `cleanup` only where a class defines it | `test_observers.py`, `test_cleanup.py` |
@@ -42,7 +43,8 @@ everything. To check the values themselves, use
 | Not promised | What to do |
 | --- | --- |
 | Loop-bound objects shared between async stages under a thread policy | Heed the `PlacementWarning`: put the step on an [`AsyncPolicy`](runtime-and-policies.md#async-steps-under-a-thread-policy) |
-| Calling the runtime from inside a stage, when that needs the lane or pool the stage is on | Nest the chain with [`.use(...)`](runtime-and-policies.md#nesting-policies) |
+| Blocking a stage on a run that needs another worker of the lane or pool the stage is on | Nest the chain with [`.use(...)`](runtime-and-policies.md#nesting-policies) |
+| Holding a lock or connection from `enter` to a later stage, across a child on another policy, while other runs block on it | Keep the step and its children on one policy, or take it in an [async stage](runtime-and-policies.md#holding-something-scarce-across-a-child) |
 | Interrupting a sync stage that is blocking a thread | Give the blocking call its own timeout |
 | A lane as a lock around a chain that has children on other policies | Keep the whole chain on the lane, or use a lock |
 | Which failure you get when several fan-out items fail at once | Handle `ExceptionGroup` in the stream interceptor's `error`, or return errors as values |

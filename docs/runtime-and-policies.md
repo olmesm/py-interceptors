@@ -28,7 +28,9 @@ worker thread), a CLI command, or a background worker thread. The workflow
 runs on an event loop the runtime owns, in a thread named
 `py-interceptors-default` that starts on the first call, and the calling
 thread blocks until the result is ready. Stages under a `ThreadPolicy` or
-`ThreadPoolPolicy` still run on that policy's threads.
+`ThreadPoolPolicy` still run on that policy's threads. If the calling thread is
+itself one of those, because a stage calls `run_blocking`, a sync chain under the
+same policy runs right there instead of waiting for another worker.
 
 ```python
 with Runtime() as runtime:
@@ -175,13 +177,34 @@ Three things cannot work, and each says so:
 | You write | You get | Do this instead |
 | --- | --- | --- |
 | `run_sync` on a chain with an async step or an `AsyncPolicy` | `ExecutionError` naming the step | `run_blocking(...)` from sync code, `await run_async(...)` from async code |
-| A stage that calls the runtime and blocks on a chain that needs the lane the stage is on | `ExecutionError` at once, not a deadlock | Nest the chain with `.use(...)`, or give it another policy |
+| A stage that blocks on a run which needs another worker of the lane the stage is on, because the chain is async or is started from another thread | `ExecutionError` at once, not a deadlock | Nest the chain with `.use(...)`, or give it another policy |
 | An async step under a thread policy that opens a client in `enter` and uses it in a later stage | `PlacementWarning` from `compile` | See [Async steps under a thread policy](#async-steps-under-a-thread-policy) |
 
+A stage may call `run_sync` or `run_blocking` for a sync chain on its own lane or
+pool: the chain runs on the worker the stage already has, so the pool's limit
+holds and nothing waits. Nesting with `.use(...)` does the same and needs no call.
+
 The second check covers the wait it can prove: one call path that holds every
-worker of the lane or pool. Several stages that each hold one worker of a pool
-while calling the runtime for more of the same pool can still use it up between
-them. Nesting with `.use(...)` avoids the problem altogether.
+worker of the lane or pool. When several stages each hold a worker of one pool and
+each block on a run that needs another, because its chain is async or it was
+started from another thread, they can still use the pool up between them and
+wait forever. Nesting with `.use(...)` avoids this. A second pool does too, but it
+has a limit of its own, so do not split a pool whose size protects something.
+
+### Holding something scarce across a child
+
+A chain with a child on another policy gives its worker back while the child
+runs. If a step takes a lock or a connection in `enter` and gives it back in a
+later stage, other runs can fill the lane or pool with stages that block on that
+same lock or connection. The run that holds it then finds no worker to release it
+on, and all of them wait forever. To avoid this, do one of these:
+
+- keep the step and everything inside it on one thread policy, so the run keeps
+  its worker until it has released
+- take it in an `async` stage under `AsyncPolicy()`, where waiting occupies no
+  worker
+- give the blocking call a timeout
+
 ## Placement examples
 
 Thread names in the last column are what `ExecutionEvent.thread` reports for

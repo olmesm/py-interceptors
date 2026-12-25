@@ -481,6 +481,9 @@ class Runtime:
         the result. Thread-policy segments still bounce out to their lanes via
         ``run_in_executor``; async segments run on the runtime portal loop.
 
+        Called from a stage that is already on a lane or pool, a sync-only
+        chain under that same policy runs on the worker it was called from.
+
         Raises ``ExecutionError`` if called from inside a running event loop.
         For async callers, use ``run_async`` instead.
         """
@@ -495,6 +498,20 @@ class Runtime:
             )
 
         plan = self.compile(chain, initial=type(payload))
+        policy = chain.policy
+        if (
+            isinstance(policy, ThreadPolicy | ThreadPoolPolicy)
+            and not plan.is_async
+            and self._is_current_policy(policy)
+        ):
+            # WHY not wait for another worker: this call occupies one already,
+            # and if every worker of the pool did the same, none would come free.
+            self._executor(policy)  # raises if the pool has another size
+            plan._validate_payload(payload)
+            scope = self._new_scope(sync_only=False)
+            context = contextvars.copy_context()
+            return cast(TOut, context.run(self._run_node_sync, chain, payload, scope))
+
         work = self._portal(_DEFAULT_PORTAL).submit(
             plan.run_async(payload), contextvars.copy_context()
         )

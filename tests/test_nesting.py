@@ -1,11 +1,12 @@
 """Any nesting of policies runs, or fails at once and says what to do instead."""
 
 import asyncio
+import contextvars
 import random
 import threading
 import warnings
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
 import pytest
@@ -230,30 +231,33 @@ def test_a_nested_run_is_a_run_of_its_own() -> None:
 def test_waiting_for_the_lane_a_stage_occupies_fails_and_says_why(
     step: type[Interceptor[Work, Work]],
 ) -> None:
-    """Before, the inner chain ran on whichever thread the call came from."""
-    lane = chain("inner").use(Identity).on(A).build()
-    outer = "run_blocking" if step is Call else "run_sync"
+    """Neither call can use the worker it came from: one needs a loop, one left it."""
+    lane = chain("inner").use(AsyncIdentity if step is Call else Identity).on(A).build()
 
     with Runtime() as runtime:
         workflow = (
             chain("outer")
-            .use(step, call=lambda ctx: getattr(runtime, outer)(lane, ctx))
+            .use(step, call=lambda ctx: runtime.run_blocking(lane, ctx))
             .on(A)
             .build()
         )
         with pytest.raises(ExecutionError, match=r"no free worker.*Nest the inner"):
             asyncio.run(runtime.run_async(workflow, Work()))
         # The lane itself is unharmed.
-        assert runtime.run_sync(lane, Work(3)) == Work(3)
+        assert runtime.run_blocking(lane, Work(3)) == Work(3)
 
 
-def test_run_sync_from_a_stage_reuses_the_lane_it_is_on() -> None:
+FROM_SYNC = pytest.mark.parametrize("run", [run_with_sync, run_with_blocking])
+
+
+@FROM_SYNC
+def test_a_sync_run_from_a_stage_reuses_the_lane_it_is_on(run: Run) -> None:
     events: list[ExecutionEvent] = []
 
     with Runtime().add_observer(events.append) as runtime:
         workflow = (
             chain("outer")
-            .use(Call, call=lambda ctx: runtime.run_sync(nest(A, B, A), ctx))
+            .use(Call, call=lambda ctx: run(runtime, nest(A, B, A), ctx))
             .on(A)
             .build()
         )
@@ -261,6 +265,67 @@ def test_run_sync_from_a_stage_reuses_the_lane_it_is_on() -> None:
 
     inner = [e.thread for e in events if e.stage == "enter" and e.path[0] == "lane-a"]
     assert inner == ["lane-a_0", "lane-b_0", "lane-a_0"]
+
+
+@FROM_SYNC
+def test_every_worker_of_a_pool_can_start_a_run_on_that_pool(run: Run) -> None:
+    all_busy = threading.Barrier(POOL.workers, timeout=5)
+    events: list[ExecutionEvent] = []
+    inner = chain("inner").use(Identity).on(POOL).build()
+
+    with Runtime().add_observer(events.append) as runtime:
+
+        def start_inner(ctx: Work) -> Work:
+            all_busy.wait()
+            return run(runtime, inner, ctx)
+
+        outer = chain("outer").use(Call, call=start_inner).on(POOL).build()
+        callers = [
+            threading.Thread(target=run, args=(runtime, outer, Work()), daemon=True)
+            for _ in range(POOL.workers)
+        ]
+        for caller in callers:
+            caller.start()
+        for caller in callers:
+            caller.join(10)
+        assert not any(caller.is_alive() for caller in callers)
+
+    def workers(name: str) -> list[str]:
+        return sorted(
+            e.thread for e in events if e.stage == "enter" and e.chain == name
+        )
+
+    assert workers("inner") == workers("outer") == ["pool_0", "pool_1"]
+
+
+def test_run_blocking_on_its_own_pool_behaves_as_it_does_elsewhere() -> None:
+    seen: contextvars.ContextVar[str] = contextvars.ContextVar("seen", default="-")
+
+    class SetsAndAwaits(Interceptor[Work, Work]):
+        input_type = Work
+        output_type = Work
+
+        def enter(self, ctx: Work) -> Awaitable[Work]:
+            seen.set("inner")
+            return asyncio.sleep(0, ctx)
+
+    inner = chain("inner").use(SetsAndAwaits).on(POOL).build()
+    resized = inner.on(ThreadPoolPolicy("pool", workers=3))
+    after: list[str] = []
+
+    with Runtime() as runtime:
+
+        def call(ctx: Work) -> Work:
+            result = runtime.run_blocking(inner, ctx)
+            after.append(seen.get())
+            with pytest.raises(ExecutionError, match="already exists with workers=2"):
+                runtime.run_blocking(resized, ctx)
+            return result
+
+        workflow = chain("outer").use(Call, call=call).on(POOL).build()
+        assert runtime.run_blocking(workflow, Work(4)) == Work(4)
+
+    assert after == ["-"]
 
 
 # --------------------------------------------------------------------------
